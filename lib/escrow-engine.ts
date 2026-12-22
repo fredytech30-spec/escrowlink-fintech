@@ -1,0 +1,465 @@
+import type {
+  AuditEvent,
+  Currency,
+  EscrowStatus,
+  EscrowTransaction,
+  PaymentRail,
+  WalletSummary,
+} from './types';
+
+export const ESCROW_FEE_RATE = 0.025;
+
+export type EscrowAction =
+  | 'FUND'
+  | 'SHIP'
+  | 'RELEASE'
+  | 'DISPUTE'
+  | 'REFUND'
+  | 'RESOLVE_SELLER';
+
+export type CreateEscrowInput = {
+  title: string;
+  category: string;
+  buyerName: string;
+  sellerName: string;
+  amount: number;
+  currency: Currency;
+  paymentRail: PaymentRail;
+};
+
+export type TransitionPayload = {
+  pin?: string;
+  reason?: string;
+  actorName?: string;
+};
+
+export type TransitionResult = {
+  ok: boolean;
+  error?: string;
+  transaction: EscrowTransaction;
+};
+
+/**
+ * Deterministic FNV-1a 32-bit hash helper for reproducible pseudo-hashes,
+ * references, and 6-digit delivery PINs.
+ */
+function fnv1a32(seed: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function buildTxHash(seed: string): string {
+  const partA = fnv1a32(`${seed}:a`).toString(16).padStart(8, '0');
+  const partB = fnv1a32(`${seed}:b`).toString(16).padStart(8, '0');
+  return `0x${partA}${partB}`;
+}
+
+function buildDeterministicPin(seed: string): string {
+  const raw = fnv1a32(`pin:${seed}`) % 900000;
+  return String(raw + 100000);
+}
+
+function roundCurrency(amount: number, currency: Currency): number {
+  if (currency === 'XAF') {
+    return Math.round(amount);
+  }
+  return Math.round(amount * 100) / 100;
+}
+
+function formatGroupedInteger(value: number): string {
+  const rounded = Math.round(value);
+  return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+export function formatMoney(amount: number, currency: Currency): string {
+  const isNegative = amount < 0;
+  const abs = Math.abs(amount);
+  const sign = isNegative ? '-' : '';
+
+  if (currency === 'XAF') {
+    return `${sign}${formatGroupedInteger(abs)} XAF`;
+  }
+
+  const fixed = abs.toFixed(2);
+  const [intPart, decPart] = fixed.split('.');
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+  if (currency === 'EUR') {
+    return `${sign}€${groupedInt}.${decPart}`;
+  }
+  return `${sign}$${groupedInt}.${decPart}`;
+}
+
+let sequenceCounter = 1004;
+
+export function createEscrowTransaction(
+  input: CreateEscrowInput
+): EscrowTransaction {
+  sequenceCounter += 1;
+  const normalizedAmount = Math.max(0, roundCurrency(input.amount, input.currency));
+  const feeAmount = roundCurrency(normalizedAmount * ESCROW_FEE_RATE, input.currency);
+  const netSellerAmount = roundCurrency(normalizedAmount - feeAmount, input.currency);
+
+  const nowIso = new Date().toISOString();
+  const seed = `${input.title}|${input.buyerName}|${input.sellerName}|${normalizedAmount}|${input.currency}|${sequenceCounter}`;
+  const refNum = String(fnv1a32(`ref:${seed}`) % 9000 + 1000);
+  const reference = `ESC-2026-${refNum}`;
+  const id = `esc_${fnv1a32(`id:${seed}`).toString(16).padStart(8, '0')}`;
+  const deliveryPin = buildDeterministicPin(seed);
+
+  const initialEvent: AuditEvent = {
+    id: `evt_${id}_1`,
+    timestamp: nowIso,
+    actor: input.sellerName.trim() || 'Seller',
+    action: 'ESCROW_CREATED',
+    detail: `Escrow contract ${reference} initialized for ${formatMoney(
+      normalizedAmount,
+      input.currency
+    )} (2.5% fee: ${formatMoney(feeAmount, input.currency)}).`,
+    txHash: buildTxHash(`${id}:CREATED:1`),
+  };
+
+  return {
+    id,
+    reference,
+    title: input.title.trim(),
+    category: input.category.trim(),
+    buyerName: input.buyerName.trim(),
+    sellerName: input.sellerName.trim(),
+    amount: normalizedAmount,
+    feeAmount,
+    netSellerAmount,
+    currency: input.currency,
+    paymentRail: input.paymentRail,
+    status: 'CREATED',
+    deliveryPin,
+    createdAt: nowIso,
+    events: [initialEvent],
+  };
+}
+
+const VALID_TRANSITIONS: Record<EscrowAction, EscrowStatus[]> = {
+  FUND: ['CREATED'],
+  SHIP: ['FUNDED'],
+  RELEASE: ['SHIPPED'],
+  DISPUTE: ['FUNDED', 'SHIPPED'],
+  REFUND: ['DISPUTED', 'FUNDED'],
+  RESOLVE_SELLER: ['DISPUTED'],
+};
+
+const TARGET_STATUS: Record<EscrowAction, EscrowStatus> = {
+  FUND: 'FUNDED',
+  SHIP: 'SHIPPED',
+  RELEASE: 'RELEASED',
+  DISPUTE: 'DISPUTED',
+  REFUND: 'REFUNDED',
+  RESOLVE_SELLER: 'RELEASED',
+};
+
+export function transitionEscrow(
+  tx: EscrowTransaction,
+  action: EscrowAction,
+  payload?: TransitionPayload
+): TransitionResult {
+  const allowedFrom = VALID_TRANSITIONS[action];
+  const nextStatus = TARGET_STATUS[action];
+
+  if (tx.status === nextStatus && action !== 'RESOLVE_SELLER') {
+    return {
+      ok: false,
+      error: `Idempotent guard: transaction ${tx.reference} is already in status ${tx.status}.`,
+      transaction: tx,
+    };
+  }
+
+  if (!allowedFrom.includes(tx.status)) {
+    return {
+      ok: false,
+      error: `Invalid state transition: cannot execute ${action} while status is ${tx.status}.`,
+      transaction: tx,
+    };
+  }
+
+  if (action === 'RELEASE') {
+    const providedPin = (payload?.pin ?? '').trim();
+    if (!providedPin) {
+      return {
+        ok: false,
+        error: 'Delivery PIN is required to release escrowed funds.',
+        transaction: tx,
+      };
+    }
+    if (providedPin !== tx.deliveryPin) {
+      return {
+        ok: false,
+        error: 'Invalid 6-digit Delivery PIN. Funds remain safely locked in escrow.',
+        transaction: tx,
+      };
+    }
+  }
+
+  if (action === 'DISPUTE') {
+    const reason = (payload?.reason ?? '').trim();
+    if (reason.length < 4) {
+      return {
+        ok: false,
+        error: 'A concise dispute reason is required to freeze settlement.',
+        transaction: tx,
+      };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextSeq = tx.events.length + 1;
+
+  let actor = payload?.actorName?.trim() || '';
+  let auditAction = '';
+  let detail = '';
+
+  switch (action) {
+    case 'FUND':
+      actor = actor || tx.buyerName;
+      auditAction = 'ESCROW_FUNDED';
+      detail = `Buyer locked ${formatMoney(
+        tx.amount,
+        tx.currency
+      )} into segregated vault via ${tx.paymentRail}.`;
+      break;
+    case 'SHIP':
+      actor = actor || tx.sellerName;
+      auditAction = 'DELIVERY_DISPATCHED';
+      detail = `Seller confirmed shipment/deliverable. Awaiting buyer 6-digit Delivery PIN verification.`;
+      break;
+    case 'RELEASE':
+      actor = actor || tx.buyerName;
+      auditAction = 'FUNDS_RELEASED';
+      detail = `Delivery PIN verified. Atomic payout of ${formatMoney(
+        tx.netSellerAmount,
+        tx.currency
+      )} settled to ${tx.sellerName} (platform fee: ${formatMoney(
+        tx.feeAmount,
+        tx.currency
+      )}).`;
+      break;
+    case 'DISPUTE':
+      actor = actor || tx.buyerName;
+      auditAction = 'DISPUTE_OPENED';
+      detail = `Settlement frozen and escalated to EscrowLink Arbiter. Reason: "${(
+        payload?.reason ?? ''
+      ).trim()}"`;
+      break;
+    case 'REFUND':
+      actor = actor || 'EscrowLink Arbiter';
+      auditAction = 'BUYER_REFUNDED';
+      detail = `Arbiter ruled in favor of buyer. Full refund of ${formatMoney(
+        tx.amount,
+        tx.currency
+      )} returned to ${tx.buyerName}.`;
+      break;
+    case 'RESOLVE_SELLER':
+      actor = actor || 'EscrowLink Arbiter';
+      auditAction = 'ARBITER_RELEASED_SELLER';
+      detail = `Arbiter override: dispute resolved in favor of seller. Net payout of ${formatMoney(
+        tx.netSellerAmount,
+        tx.currency
+      )} released to ${tx.sellerName}.`;
+      break;
+  }
+
+  const nextEvent: AuditEvent = {
+    id: `evt_${tx.id}_${nextSeq}`,
+    timestamp: nowIso,
+    actor,
+    action: auditAction,
+    detail,
+    txHash: buildTxHash(`${tx.id}:${action}:${nextSeq}:${nowIso}`),
+  };
+
+  const updated: EscrowTransaction = {
+    ...tx,
+    status: nextStatus,
+    disputeReason:
+      action === 'DISPUTE' ? (payload?.reason ?? '').trim() : tx.disputeReason,
+    events: [...tx.events, nextEvent],
+  };
+
+  return {
+    ok: true,
+    transaction: updated,
+  };
+}
+
+export function computeSellerWallet(
+  transactions: EscrowTransaction[],
+  currency: Currency
+): WalletSummary {
+  let availableBalance = 0;
+  let pendingEscrowBalance = 0;
+  let totalReleased = 0;
+
+  for (const tx of transactions) {
+    if (tx.currency !== currency) continue;
+
+    if (tx.status === 'RELEASED') {
+      availableBalance += tx.netSellerAmount;
+      totalReleased += tx.netSellerAmount;
+    } else if (
+      tx.status === 'FUNDED' ||
+      tx.status === 'SHIPPED' ||
+      tx.status === 'DISPUTED'
+    ) {
+      pendingEscrowBalance += tx.netSellerAmount;
+    }
+  }
+
+  return {
+    availableBalance: roundCurrency(availableBalance, currency),
+    pendingEscrowBalance: roundCurrency(pendingEscrowBalance, currency),
+    totalReleased: roundCurrency(totalReleased, currency),
+    currency,
+  };
+}
+
+export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
+  {
+    id: 'esc_demo_mbp_01',
+    reference: 'ESC-2026-4821',
+    title: 'MacBook Pro 14" M3 Pro (512GB) — WhatsApp Commerce',
+    category: 'Electronics & High-Ticket Social Commerce',
+    buyerName: 'Kévin Ndiaye',
+    sellerName: 'Douala Tech Vault SARL',
+    amount: 850000,
+    feeAmount: 21250,
+    netSellerAmount: 828750,
+    currency: 'XAF',
+    paymentRail: 'mtn_momo',
+    status: 'SHIPPED',
+    deliveryPin: '482916',
+    createdAt: '2026-03-14T09:15:00.000Z',
+    events: [
+      {
+        id: 'evt_esc_demo_mbp_01_1',
+        timestamp: '2026-03-14T09:15:00.000Z',
+        actor: 'Douala Tech Vault SARL',
+        action: 'ESCROW_CREATED',
+        detail:
+          'Escrow contract ESC-2026-4821 initialized for 850 000 XAF (2.5% fee: 21 250 XAF).',
+        txHash: '0x9f31a2c47b8e1104',
+      },
+      {
+        id: 'evt_esc_demo_mbp_01_2',
+        timestamp: '2026-03-14T09:28:00.000Z',
+        actor: 'Kévin Ndiaye',
+        action: 'ESCROW_FUNDED',
+        detail:
+          'Buyer locked 850 000 XAF into segregated vault via mtn_momo.',
+        txHash: '0x3c84d91a5e2f7a09',
+      },
+      {
+        id: 'evt_esc_demo_mbp_01_3',
+        timestamp: '2026-03-14T13:40:00.000Z',
+        actor: 'Douala Tech Vault SARL',
+        action: 'DELIVERY_DISPATCHED',
+        detail:
+          'Courier dispatched from Akwa, Douala to Yaoundé Bastos. Awaiting buyer 6-digit Delivery PIN verification.',
+        txHash: '0x71e2b84c0a4d9f12',
+      },
+    ],
+  },
+  {
+    id: 'esc_demo_uiux_02',
+    reference: 'ESC-2026-7394',
+    title: 'Fintech Mobile App Design System — Milestone 2',
+    category: 'Freelance & Digital Services',
+    buyerName: 'Studio Lumière Paris SAS',
+    sellerName: 'Amina Kouyaté (Product Designer)',
+    amount: 1800,
+    feeAmount: 45,
+    netSellerAmount: 1755,
+    currency: 'EUR',
+    paymentRail: 'card_stripe',
+    status: 'FUNDED',
+    deliveryPin: '739405',
+    createdAt: '2026-03-13T14:05:00.000Z',
+    events: [
+      {
+        id: 'evt_esc_demo_uiux_02_1',
+        timestamp: '2026-03-13T14:05:00.000Z',
+        actor: 'Amina Kouyaté (Product Designer)',
+        action: 'ESCROW_CREATED',
+        detail:
+          'Escrow contract ESC-2026-7394 initialized for €1,800.00 (2.5% fee: €45.00).',
+        txHash: '0x5a12f0c84d913e77',
+      },
+      {
+        id: 'evt_esc_demo_uiux_02_2',
+        timestamp: '2026-03-13T14:22:00.000Z',
+        actor: 'Studio Lumière Paris SAS',
+        action: 'ESCROW_FUNDED',
+        detail:
+          'Buyer locked €1,800.00 into segregated vault via card_stripe.',
+        txHash: '0x8b44c19e2a7d6f30',
+      },
+    ],
+  },
+  {
+    id: 'esc_demo_logi_03',
+    reference: 'ESC-2026-9108',
+    title: 'Solar Inverter Import Batch (12 Units) — Container #CM-409',
+    category: 'B2B Cross-Border Logistics',
+    buyerName: 'Helios Energy Cameroun',
+    sellerName: 'Shenzhen VoltGrid Export Ltd.',
+    amount: 3200,
+    feeAmount: 80,
+    netSellerAmount: 3120,
+    currency: 'USD',
+    paymentRail: 'card_stripe',
+    status: 'DISPUTED',
+    deliveryPin: '910842',
+    createdAt: '2026-03-10T08:00:00.000Z',
+    disputeReason:
+      '2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release.',
+    events: [
+      {
+        id: 'evt_esc_demo_logi_03_1',
+        timestamp: '2026-03-10T08:00:00.000Z',
+        actor: 'Shenzhen VoltGrid Export Ltd.',
+        action: 'ESCROW_CREATED',
+        detail:
+          'Escrow contract ESC-2026-9108 initialized for $3,200.00 (2.5% fee: $80.00).',
+        txHash: '0x2d90e7a14c5f8b61',
+      },
+      {
+        id: 'evt_esc_demo_logi_03_2',
+        timestamp: '2026-03-10T09:12:00.000Z',
+        actor: 'Helios Energy Cameroun',
+        action: 'ESCROW_FUNDED',
+        detail:
+          'Buyer locked $3,200.00 into segregated vault via card_stripe.',
+        txHash: '0x6e17b3d89f0c4a25',
+      },
+      {
+        id: 'evt_esc_demo_logi_03_3',
+        timestamp: '2026-03-11T16:45:00.000Z',
+        actor: 'Shenzhen VoltGrid Export Ltd.',
+        action: 'DELIVERY_DISPATCHED',
+        detail:
+          'Bill of Lading uploaded for Kribi Deep Sea Port arrival. Awaiting buyer 6-digit Delivery PIN verification.',
+        txHash: '0x4f83a9c21d6e5b90',
+      },
+      {
+        id: 'evt_esc_demo_logi_03_4',
+        timestamp: '2026-03-12T11:30:00.000Z',
+        actor: 'Helios Energy Cameroun',
+        action: 'DISPUTE_OPENED',
+        detail:
+          'Settlement frozen and escalated to EscrowLink Arbiter. Reason: "2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release."',
+        txHash: '0xc194d2f78a3b6e04',
+      },
+    ],
+  },
+];

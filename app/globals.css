@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-ink: #0B1220;
+  --color-ink-muted: #475569;
+  --color-ink-subtle: #64748B;
+  --color-border-hairline: #E2E8F0;
+  --color-border-strong: #CBD5E1;
+
+  --color-trust: #0F766E;
+  --color-trust-hover: #115E59;
+  --color-trust-soft: #F0FDFA;
+
+  --color-released: #15803D;
+  --color-released-soft: #F0FDF4;
+
+  --color-held: #D97706;
+  --color-held-soft: #FFFBEB;
+
+  --color-dispute: #DC2626;
+  --color-dispute-soft: #FEF2F2;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    min-height: 100vh;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.card-editorial {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border-hairline);
+  border-radius: 0.75rem;
+}
