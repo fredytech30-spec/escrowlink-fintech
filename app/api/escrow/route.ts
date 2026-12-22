@@ -6,6 +6,12 @@ import {
   type EscrowAction,
   type TransitionPayload,
 } from '@/lib/escrow-engine';
+import {
+  IDEMPOTENCY_HEADER,
+  escrowIdempotencyStore,
+  escrowPinAttemptGuard,
+  executeIdempotentOperation,
+} from '@/lib/idempotency';
 import type {
   Currency,
   EscrowTransaction,
@@ -135,57 +141,84 @@ export async function POST(request: Request) {
     }
 
     const operation = rawBody.operation;
-
-    if (operation === 'create') {
-      const parsed = parseCreateInput(rawBody);
-      if (!parsed.ok) {
-        return NextResponse.json(
-          { ok: false, error: parsed.error },
-          { status: 400 }
-        );
-      }
-
-      const transaction = createEscrowTransaction(parsed.data);
+    if (operation !== 'create' && operation !== 'transition') {
       return NextResponse.json(
-        { ok: true, transaction },
-        { status: 201 }
+        {
+          ok: false,
+          error: 'Unsupported operation. Expected "create" or "transition".',
+        },
+        { status: 400 }
       );
     }
 
-    if (operation === 'transition') {
-      if (!isEscrowTransaction(rawBody.transaction)) {
-        return NextResponse.json(
-          { ok: false, error: 'Valid escrow transaction object is required.' },
-          { status: 400 }
+    const idempotencyKey = request.headers.get(IDEMPOTENCY_HEADER);
+
+    const idempotentResult = await executeIdempotentOperation({
+      store: escrowIdempotencyStore,
+      idempotencyKey,
+      fingerprintPayload: rawBody,
+      run: () => {
+        if (operation === 'create') {
+          const parsed = parseCreateInput(rawBody);
+          if (!parsed.ok) {
+            return {
+              status: 400,
+              body: { ok: false, error: parsed.error },
+            };
+          }
+
+          const transaction = createEscrowTransaction(parsed.data);
+          return {
+            status: 201,
+            body: { ok: true, transaction },
+          };
+        }
+
+        if (!isEscrowTransaction(rawBody.transaction)) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: 'Valid escrow transaction object is required.',
+            },
+          };
+        }
+
+        if (!isEscrowAction(rawBody.action)) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error:
+                'Action must be one of FUND, SHIP, RELEASE, DISPUTE, REFUND, or RESOLVE_SELLER.',
+            },
+          };
+        }
+
+        const payload = parseTransitionPayload(rawBody.payload);
+        const hydratedTx = escrowPinAttemptGuard.hydrateTransaction(
+          rawBody.transaction
         );
-      }
+        const result = transitionEscrow(hydratedTx, rawBody.action, payload);
+        escrowPinAttemptGuard.syncFromTransaction(result.transaction);
 
-      if (!isEscrowAction(rawBody.action)) {
-        return NextResponse.json(
-          {
-            ok: false,
-            error:
-              'Action must be one of FUND, SHIP, RELEASE, DISPUTE, REFUND, or RESOLVE_SELLER.',
-          },
-          { status: 400 }
-        );
-      }
+        const status = result.ok
+          ? 200
+          : result.code === 'PIN_LOCKED'
+            ? 423
+            : 400;
 
-      const payload = parseTransitionPayload(rawBody.payload);
-      const result = transitionEscrow(rawBody.transaction, rawBody.action, payload);
-
-      return NextResponse.json(result, {
-        status: result.ok ? 200 : 400,
-      });
-    }
-
-    return NextResponse.json(
-      {
-        ok: false,
-        error: 'Unsupported operation. Expected "create" or "transition".',
+        return {
+          status,
+          body: result,
+        };
       },
-      { status: 400 }
-    );
+    });
+
+    return NextResponse.json(idempotentResult.body, {
+      status: idempotentResult.status,
+      headers: idempotentResult.headers,
+    });
   } catch {
     return NextResponse.json(
       { ok: false, error: 'Malformed JSON payload or internal server error.' },

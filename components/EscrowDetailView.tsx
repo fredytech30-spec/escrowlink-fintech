@@ -26,6 +26,7 @@ import {
   verifyAuditChain,
 } from '@/lib/crypto';
 import { formatMoney, type EscrowAction } from '@/lib/escrow-engine';
+import { MAX_PIN_ATTEMPTS } from '@/lib/idempotency';
 import type {
   ActorView,
   EscrowStatus,
@@ -118,6 +119,10 @@ const COPY = {
     pinHintLabel: 'PIN privé acheteur (démo) :',
     fillPin: 'Pré-remplir',
     releaseBtn: 'Libérer les fonds atomiquement',
+    pinLockedTitle: 'PIN_LOCKED · Vérification bloquée après 5 échecs',
+    pinLockedDesc:
+      'Par sécurité anti-bruteforce, la libération par PIN est verrouillée après 5 tentatives erronées. Ouvrez un litige ci-dessous pour intervention de l’Arbitre.',
+    pinAttemptsWarning: 'Tentatives PIN restantes avant verrouillage :',
     openDisputeToggle: 'Signaler un problème / Ouvrir un litige',
     disputePlaceholder: 'Décrivez précisément le motif du litige (ex. colis endommagé, non conforme)...',
     submitDispute: 'Geler les fonds & escalader à l’Arbitre',
@@ -190,6 +195,10 @@ const COPY = {
     pinHintLabel: 'Private Buyer PIN (demo):',
     fillPin: 'Auto-fill',
     releaseBtn: 'Release Funds Atomically',
+    pinLockedTitle: 'PIN_LOCKED · Verification Locked After 5 Attempts',
+    pinLockedDesc:
+      'Anti-bruteforce protection locked PIN release after 5 failed attempts. Open a dispute below to escalate settlement to the EscrowLink Arbiter.',
+    pinAttemptsWarning: 'Remaining PIN attempts before lockout:',
     openDisputeToggle: 'Report Issue / Open Dispute',
     disputePlaceholder: 'Describe the dispute reason clearly (e.g. damaged seal, missing item)...',
     submitDispute: 'Freeze Settlement & Escalate to Arbiter',
@@ -284,6 +293,10 @@ export function EscrowDetailView({
   const currentStep = getStepIndex(transaction.status);
   const RailIcon = transaction.paymentRail === 'card_stripe' ? CreditCard : Smartphone;
   const chainStatus = verifyAuditChain(transaction.id, transaction.events);
+  const pinAttempts = transaction.pinAttempts ?? 0;
+  const isPinLocked =
+    Boolean(transaction.pinLocked) || pinAttempts >= MAX_PIN_ATTEMPTS;
+  const remainingPinAttempts = Math.max(0, MAX_PIN_ATTEMPTS - pinAttempts);
 
   const executeTransition = (
     action: EscrowAction,
@@ -590,55 +603,80 @@ export function EscrowDetailView({
 
                 {transaction.status === 'SHIPPED' && (
                   <div className="space-y-4">
-                    <div className="rounded-lg border border-[#0F766E]/25 bg-[#F8FAFC] p-4">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-[#0B1220]">
-                        <KeyRound className="h-4 w-4 text-[#0F766E]" />
-                        {t.pinTitle}
-                      </div>
-                      <p className="mt-1 text-xs text-slate-600">{t.pinDesc}</p>
-
-                      {/* Demo PIN Hint for Buyer Only */}
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E2E8F0] bg-white px-3 py-2">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="text-slate-500">{t.pinHintLabel}</span>
-                          <span className="font-mono text-sm font-bold tracking-[0.2em] text-[#0F766E] tabular-nums">
-                            {transaction.deliveryPin}
-                          </span>
+                    {isPinLocked ? (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-dispute/30 bg-dispute-soft p-4"
+                      >
+                        <div className="flex items-start gap-2.5 text-dispute">
+                          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                          <div>
+                            <p className="text-xs font-semibold tabular-nums">
+                              {t.pinLockedTitle}
+                            </p>
+                            <p className="mt-1 text-xs leading-relaxed text-ink">
+                              {t.pinLockedDesc}
+                            </p>
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setPinInput(transaction.deliveryPin)}
-                          className="rounded-md border border-[#0F766E]/30 bg-[#0F766E]/5 px-2 py-0.5 text-[11px] font-semibold text-[#0F766E] hover:bg-[#0F766E]/10"
-                        >
-                          {t.fillPin}
-                        </button>
                       </div>
+                    ) : (
+                      <div className="rounded-lg border border-[#0F766E]/25 bg-[#F8FAFC] p-4">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-[#0B1220]">
+                          <KeyRound className="h-4 w-4 text-[#0F766E]" />
+                          {t.pinTitle}
+                        </div>
+                        <p className="mt-1 text-xs text-slate-600">{t.pinDesc}</p>
 
-                      <div className="mt-3 flex flex-col gap-2.5 sm:flex-row">
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={6}
-                          value={pinInput}
-                          onChange={(e) =>
-                            setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))
-                          }
-                          placeholder={t.pinPlaceholder}
-                          aria-label={t.pinTitle}
-                          className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2 text-center font-mono text-base font-bold tracking-[0.35em] text-[#0B1220] tabular-nums focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/15 focus:outline-none sm:w-44"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            executeTransition('RELEASE', { pin: pinInput })
-                          }
-                          className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#15803D] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#166534]"
-                        >
-                          <CheckCircle2 className="h-4 w-4" />
-                          {t.releaseBtn}
-                        </button>
+                        {pinAttempts > 0 && (
+                          <p className="mt-2 rounded-md border border-held/30 bg-held-soft px-3 py-1.5 text-xs font-semibold text-ink tabular-nums">
+                            {t.pinAttemptsWarning} {remainingPinAttempts}/{MAX_PIN_ATTEMPTS}
+                          </p>
+                        )}
+
+                        {/* Demo PIN Hint for Buyer Only */}
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E2E8F0] bg-white px-3 py-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="text-slate-500">{t.pinHintLabel}</span>
+                            <span className="font-mono text-sm font-bold tracking-[0.2em] text-[#0F766E] tabular-nums">
+                              {transaction.deliveryPin}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPinInput(transaction.deliveryPin)}
+                            className="rounded-md border border-[#0F766E]/30 bg-[#0F766E]/5 px-2 py-0.5 text-xs font-semibold text-[#0F766E] transition-colors duration-150 hover:bg-[#0F766E]/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust"
+                          >
+                            {t.fillPin}
+                          </button>
+                        </div>
+
+                        <div className="mt-3 flex flex-col gap-2.5 sm:flex-row">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={pinInput}
+                            onChange={(e) =>
+                              setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))
+                            }
+                            placeholder={t.pinPlaceholder}
+                            aria-label={t.pinTitle}
+                            className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2 text-center font-mono text-base font-bold tracking-[0.35em] text-[#0B1220] tabular-nums focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/15 focus:outline-none sm:w-44"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              executeTransition('RELEASE', { pin: pinInput })
+                            }
+                            className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#15803D] px-4 py-2 text-xs font-semibold text-white transition-colors duration-150 hover:bg-[#166534] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-released"
+                          >
+                            <CheckCircle2 className="h-4 w-4" />
+                            {t.releaseBtn}
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* Buyer Dispute Option */}
                     {!showDisputeForm ? (

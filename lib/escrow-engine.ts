@@ -4,12 +4,14 @@ import {
   isValidSha256Prefixed,
   sha256Hex,
 } from './crypto.ts';
+import { MAX_PIN_ATTEMPTS, constantTimePinEqual } from './idempotency.ts';
 import type {
   AuditEvent,
   Currency,
   EscrowStatus,
   EscrowTransaction,
   PaymentRail,
+  PinGuardErrorCode,
   WalletSummary,
 } from './types';
 
@@ -39,9 +41,17 @@ export type TransitionPayload = {
   actorName?: string;
 };
 
+export type TransitionCode =
+  | PinGuardErrorCode
+  | 'ALREADY_IN_STATE'
+  | 'INVALID_TRANSITION'
+  | 'DISPUTE_REASON_REQUIRED';
+
 export type TransitionResult = {
   ok: boolean;
   error?: string;
+  code?: TransitionCode;
+  remainingAttempts?: number;
   transaction: EscrowTransaction;
 };
 
@@ -168,6 +178,8 @@ export function createEscrowTransaction(
     paymentRail: input.paymentRail,
     status: 'CREATED',
     deliveryPin,
+    pinAttempts: 0,
+    pinLocked: false,
     createdAt: nowIso,
     events: [initialEvent],
   };
@@ -191,6 +203,34 @@ const TARGET_STATUS: Record<EscrowAction, EscrowStatus> = {
   RESOLVE_SELLER: 'RELEASED',
 };
 
+function appendChainedAuditEvent(
+  tx: EscrowTransaction,
+  params: {
+    timestamp: string;
+    actor: string;
+    action: string;
+    detail: string;
+  }
+): AuditEvent {
+  const nextSeq = tx.events.length + 1;
+  const lastEvent = tx.events[tx.events.length - 1];
+  const candidatePrev = lastEvent?.eventHash || lastEvent?.txHash || '';
+  const prevHash = isValidSha256Prefixed(candidatePrev)
+    ? candidatePrev
+    : GENESIS_PREV_HASH;
+
+  return createChainedAuditEvent({
+    transactionId: tx.id,
+    eventId: `evt_${tx.id}_${nextSeq}`,
+    seq: nextSeq,
+    timestamp: params.timestamp,
+    actor: params.actor,
+    action: params.action,
+    detail: params.detail,
+    prevHash,
+  });
+}
+
 export function transitionEscrow(
   tx: EscrowTransaction,
   action: EscrowAction,
@@ -202,6 +242,7 @@ export function transitionEscrow(
   if (tx.status === nextStatus && action !== 'RESOLVE_SELLER') {
     return {
       ok: false,
+      code: 'ALREADY_IN_STATE',
       error: `Idempotent guard: transaction ${tx.reference} is already in status ${tx.status}.`,
       transaction: tx,
     };
@@ -210,25 +251,78 @@ export function transitionEscrow(
   if (!allowedFrom.includes(tx.status)) {
     return {
       ok: false,
+      code: 'INVALID_TRANSITION',
       error: `Invalid state transition: cannot execute ${action} while status is ${tx.status}.`,
       transaction: tx,
     };
   }
 
   if (action === 'RELEASE') {
+    const currentAttempts = Math.max(0, tx.pinAttempts ?? 0);
+    const alreadyLocked =
+      Boolean(tx.pinLocked) || currentAttempts >= MAX_PIN_ATTEMPTS;
+
+    if (alreadyLocked) {
+      const normalizedTx = tx.pinLocked
+        ? tx
+        : {
+            ...tx,
+            pinAttempts: Math.max(currentAttempts, MAX_PIN_ATTEMPTS),
+            pinLocked: true,
+          };
+      return {
+        ok: false,
+        code: 'PIN_LOCKED',
+        remainingAttempts: 0,
+        error:
+          'PIN_LOCKED: Delivery PIN locked after 5 failed attempts. Escalate to Dispute for Arbiter resolution.',
+        transaction: normalizedTx,
+      };
+    }
+
     const providedPin = (payload?.pin ?? '').trim();
     if (!providedPin) {
       return {
         ok: false,
+        code: 'PIN_REQUIRED',
+        remainingAttempts: Math.max(0, MAX_PIN_ATTEMPTS - currentAttempts),
         error: 'Delivery PIN is required to release escrowed funds.',
         transaction: tx,
       };
     }
-    if (providedPin !== tx.deliveryPin) {
+
+    if (!constantTimePinEqual(providedPin, tx.deliveryPin)) {
+      const nextAttempts = currentAttempts + 1;
+      const isNowLocked = nextAttempts >= MAX_PIN_ATTEMPTS;
+      const remainingAttempts = Math.max(0, MAX_PIN_ATTEMPTS - nextAttempts);
+      const nowIso = new Date().toISOString();
+      const actor = payload?.actorName?.trim() || tx.buyerName;
+
+      const securityEvent = appendChainedAuditEvent(tx, {
+        timestamp: nowIso,
+        actor,
+        action: isNowLocked ? 'PIN_LOCKED' : 'PIN_ATTEMPT_FAILED',
+        detail: isNowLocked
+          ? `Anti-bruteforce guard triggered: Delivery PIN locked after ${nextAttempts}/${MAX_PIN_ATTEMPTS} failed attempts (PIN_LOCKED).`
+          : `Invalid Delivery PIN attempt (${nextAttempts}/${MAX_PIN_ATTEMPTS}). ${remainingAttempts} attempt(s) remaining before lockout.`,
+      });
+
+      const updatedOnFail: EscrowTransaction = {
+        ...tx,
+        pinAttempts: nextAttempts,
+        pinLocked: isNowLocked,
+        pinLockedAt: isNowLocked ? nowIso : tx.pinLockedAt,
+        events: [...tx.events, securityEvent],
+      };
+
       return {
         ok: false,
-        error: 'Invalid 6-digit Delivery PIN. Funds remain safely locked in escrow.',
-        transaction: tx,
+        code: isNowLocked ? 'PIN_LOCKED' : 'PIN_INVALID',
+        remainingAttempts,
+        error: isNowLocked
+          ? 'PIN_LOCKED: Maximum 5 Delivery PIN attempts exceeded. Release is locked; open a dispute for Arbiter resolution.'
+          : `Invalid 6-digit Delivery PIN (${remainingAttempts} of ${MAX_PIN_ATTEMPTS} attempts remaining).`,
+        transaction: updatedOnFail,
       };
     }
   }
@@ -238,6 +332,7 @@ export function transitionEscrow(
     if (reason.length < 4) {
       return {
         ok: false,
+        code: 'DISPUTE_REASON_REQUIRED',
         error: 'A concise dispute reason is required to freeze settlement.',
         transaction: tx,
       };
@@ -245,7 +340,6 @@ export function transitionEscrow(
   }
 
   const nowIso = new Date().toISOString();
-  const nextSeq = tx.events.length + 1;
 
   let actor = payload?.actorName?.trim() || '';
   let auditAction = '';
@@ -301,21 +395,11 @@ export function transitionEscrow(
       break;
   }
 
-  const lastEvent = tx.events[tx.events.length - 1];
-  const candidatePrev = lastEvent?.eventHash || lastEvent?.txHash || '';
-  const prevHash = isValidSha256Prefixed(candidatePrev)
-    ? candidatePrev
-    : GENESIS_PREV_HASH;
-
-  const nextEvent = createChainedAuditEvent({
-    transactionId: tx.id,
-    eventId: `evt_${tx.id}_${nextSeq}`,
-    seq: nextSeq,
+  const nextEvent = appendChainedAuditEvent(tx, {
     timestamp: nowIso,
     actor,
     action: auditAction,
     detail,
-    prevHash,
   });
 
   const updated: EscrowTransaction = {
@@ -323,6 +407,9 @@ export function transitionEscrow(
     status: nextStatus,
     disputeReason:
       action === 'DISPUTE' ? (payload?.reason ?? '').trim() : tx.disputeReason,
+    pinAttempts: action === 'RELEASE' ? 0 : tx.pinAttempts,
+    pinLocked: action === 'RELEASE' ? false : tx.pinLocked,
+    pinLockedAt: action === 'RELEASE' ? undefined : tx.pinLockedAt,
     events: [...tx.events, nextEvent],
   };
 

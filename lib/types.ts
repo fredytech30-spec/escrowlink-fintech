@@ -86,6 +86,8 @@ export type TrialBalance = {
   accounts: Record<AccountCode, AccountBalanceRow>;
 };
 
+export type PinGuardErrorCode = 'PIN_REQUIRED' | 'PIN_INVALID' | 'PIN_LOCKED';
+
 export type AuditEvent = {
   id: string;
   seq: number;
@@ -113,6 +115,9 @@ export type EscrowTransaction = {
   paymentRail: PaymentRail;
   status: EscrowStatus;
   deliveryPin: string;
+  pinAttempts?: number;
+  pinLocked?: boolean;
+  pinLockedAt?: string;
   createdAt: string;
   disputeReason?: string;
   events: AuditEvent[];

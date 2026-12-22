@@ -240,13 +240,15 @@ export default function EscrowLinkApp() {
     }
 
     const result = transitionEscrow(target, action, payload);
+    if (result.transaction !== target) {
+      setTransactions((prev) =>
+        prev.map((tx) => (tx.id === txId ? result.transaction : tx))
+      );
+    }
     if (!result.ok) {
       return { ok: false, error: result.error };
     }
 
-    setTransactions((prev) =>
-      prev.map((tx) => (tx.id === txId ? result.transaction : tx))
-    );
     return { ok: true };
   }
 

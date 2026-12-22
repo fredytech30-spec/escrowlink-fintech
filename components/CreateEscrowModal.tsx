@@ -203,10 +203,18 @@ export function CreateEscrowModal({
       paymentRail,
     };
 
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `create-${crypto.randomUUID()}`
+        : `create-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
     try {
       const response = await fetch('/api/escrow', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
         body: JSON.stringify({ operation: 'create', ...payload }),
       });
 
