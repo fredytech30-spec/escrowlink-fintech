@@ -1,3 +1,9 @@
+import {
+  GENESIS_PREV_HASH,
+  createChainedAuditEvent,
+  isValidSha256Prefixed,
+  sha256Hex,
+} from './crypto.ts';
 import type {
   AuditEvent,
   Currency,
@@ -40,27 +46,50 @@ export type TransitionResult = {
 };
 
 /**
- * Deterministic FNV-1a 32-bit hash helper for reproducible pseudo-hashes,
- * references, and 6-digit delivery PINs.
+ * Derives a deterministic 32-bit unsigned integer from a SHA-256 digest
+ * for reproducible contract IDs, references, and 6-digit delivery PINs.
  */
-function fnv1a32(seed: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return hash >>> 0;
-}
-
-function buildTxHash(seed: string): string {
-  const partA = fnv1a32(`${seed}:a`).toString(16).padStart(8, '0');
-  const partB = fnv1a32(`${seed}:b`).toString(16).padStart(8, '0');
-  return `0x${partA}${partB}`;
+function sha256Uint32(seed: string): number {
+  return parseInt(sha256Hex(seed).slice(0, 8), 16) >>> 0;
 }
 
 function buildDeterministicPin(seed: string): string {
-  const raw = fnv1a32(`pin:${seed}`) % 900000;
+  const raw = sha256Uint32(`pin:${seed}`) % 900000;
   return String(raw + 100000);
+}
+
+type SeedEventInput = {
+  id: string;
+  timestamp: string;
+  actor: string;
+  action: string;
+  detail: string;
+};
+
+function buildSeedAuditChain(
+  transactionId: string,
+  seeds: readonly SeedEventInput[]
+): AuditEvent[] {
+  const chain: AuditEvent[] = [];
+  let prevHash = GENESIS_PREV_HASH;
+
+  for (let i = 0; i < seeds.length; i += 1) {
+    const seed = seeds[i];
+    const chained = createChainedAuditEvent({
+      transactionId,
+      eventId: seed.id,
+      seq: i + 1,
+      timestamp: seed.timestamp,
+      actor: seed.actor,
+      action: seed.action,
+      detail: seed.detail,
+      prevHash,
+    });
+    chain.push(chained);
+    prevHash = chained.eventHash;
+  }
+
+  return chain;
 }
 
 function roundCurrency(amount: number, currency: Currency): number {
@@ -106,13 +135,15 @@ export function createEscrowTransaction(
 
   const nowIso = new Date().toISOString();
   const seed = `${input.title}|${input.buyerName}|${input.sellerName}|${normalizedAmount}|${input.currency}|${sequenceCounter}`;
-  const refNum = String(fnv1a32(`ref:${seed}`) % 9000 + 1000);
+  const refNum = String((sha256Uint32(`ref:${seed}`) % 9000) + 1000);
   const reference = `ESC-2026-${refNum}`;
-  const id = `esc_${fnv1a32(`id:${seed}`).toString(16).padStart(8, '0')}`;
+  const id = `esc_${sha256Hex(`id:${seed}`).slice(0, 12)}`;
   const deliveryPin = buildDeterministicPin(seed);
 
-  const initialEvent: AuditEvent = {
-    id: `evt_${id}_1`,
+  const initialEvent = createChainedAuditEvent({
+    transactionId: id,
+    eventId: `evt_${id}_1`,
+    seq: 1,
     timestamp: nowIso,
     actor: input.sellerName.trim() || 'Seller',
     action: 'ESCROW_CREATED',
@@ -120,8 +151,8 @@ export function createEscrowTransaction(
       normalizedAmount,
       input.currency
     )} (2.5% fee: ${formatMoney(feeAmount, input.currency)}).`,
-    txHash: buildTxHash(`${id}:CREATED:1`),
-  };
+    prevHash: GENESIS_PREV_HASH,
+  });
 
   return {
     id,
@@ -270,14 +301,22 @@ export function transitionEscrow(
       break;
   }
 
-  const nextEvent: AuditEvent = {
-    id: `evt_${tx.id}_${nextSeq}`,
+  const lastEvent = tx.events[tx.events.length - 1];
+  const candidatePrev = lastEvent?.eventHash || lastEvent?.txHash || '';
+  const prevHash = isValidSha256Prefixed(candidatePrev)
+    ? candidatePrev
+    : GENESIS_PREV_HASH;
+
+  const nextEvent = createChainedAuditEvent({
+    transactionId: tx.id,
+    eventId: `evt_${tx.id}_${nextSeq}`,
+    seq: nextSeq,
     timestamp: nowIso,
     actor,
     action: auditAction,
     detail,
-    txHash: buildTxHash(`${tx.id}:${action}:${nextSeq}:${nowIso}`),
-  };
+    prevHash,
+  });
 
   const updated: EscrowTransaction = {
     ...tx,
@@ -340,7 +379,7 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
     status: 'SHIPPED',
     deliveryPin: '482916',
     createdAt: '2026-03-14T09:15:00.000Z',
-    events: [
+    events: buildSeedAuditChain('esc_demo_mbp_01', [
       {
         id: 'evt_esc_demo_mbp_01_1',
         timestamp: '2026-03-14T09:15:00.000Z',
@@ -348,7 +387,6 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'ESCROW_CREATED',
         detail:
           'Escrow contract ESC-2026-4821 initialized for 850 000 XAF (2.5% fee: 21 250 XAF).',
-        txHash: '0x9f31a2c47b8e1104',
       },
       {
         id: 'evt_esc_demo_mbp_01_2',
@@ -357,7 +395,6 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'ESCROW_FUNDED',
         detail:
           'Buyer locked 850 000 XAF into segregated vault via mtn_momo.',
-        txHash: '0x3c84d91a5e2f7a09',
       },
       {
         id: 'evt_esc_demo_mbp_01_3',
@@ -366,9 +403,8 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'DELIVERY_DISPATCHED',
         detail:
           'Courier dispatched from Akwa, Douala to Yaoundé Bastos. Awaiting buyer 6-digit Delivery PIN verification.',
-        txHash: '0x71e2b84c0a4d9f12',
       },
-    ],
+    ]),
   },
   {
     id: 'esc_demo_uiux_02',
@@ -385,7 +421,7 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
     status: 'FUNDED',
     deliveryPin: '739405',
     createdAt: '2026-03-13T14:05:00.000Z',
-    events: [
+    events: buildSeedAuditChain('esc_demo_uiux_02', [
       {
         id: 'evt_esc_demo_uiux_02_1',
         timestamp: '2026-03-13T14:05:00.000Z',
@@ -393,7 +429,6 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'ESCROW_CREATED',
         detail:
           'Escrow contract ESC-2026-7394 initialized for €1,800.00 (2.5% fee: €45.00).',
-        txHash: '0x5a12f0c84d913e77',
       },
       {
         id: 'evt_esc_demo_uiux_02_2',
@@ -402,9 +437,8 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'ESCROW_FUNDED',
         detail:
           'Buyer locked €1,800.00 into segregated vault via card_stripe.',
-        txHash: '0x8b44c19e2a7d6f30',
       },
-    ],
+    ]),
   },
   {
     id: 'esc_demo_logi_03',
@@ -423,7 +457,7 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
     createdAt: '2026-03-10T08:00:00.000Z',
     disputeReason:
       '2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release.',
-    events: [
+    events: buildSeedAuditChain('esc_demo_logi_03', [
       {
         id: 'evt_esc_demo_logi_03_1',
         timestamp: '2026-03-10T08:00:00.000Z',
@@ -431,7 +465,6 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'ESCROW_CREATED',
         detail:
           'Escrow contract ESC-2026-9108 initialized for $3,200.00 (2.5% fee: $80.00).',
-        txHash: '0x2d90e7a14c5f8b61',
       },
       {
         id: 'evt_esc_demo_logi_03_2',
@@ -440,7 +473,6 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'ESCROW_FUNDED',
         detail:
           'Buyer locked $3,200.00 into segregated vault via card_stripe.',
-        txHash: '0x6e17b3d89f0c4a25',
       },
       {
         id: 'evt_esc_demo_logi_03_3',
@@ -449,7 +481,6 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'DELIVERY_DISPATCHED',
         detail:
           'Bill of Lading uploaded for Kribi Deep Sea Port arrival. Awaiting buyer 6-digit Delivery PIN verification.',
-        txHash: '0x4f83a9c21d6e5b90',
       },
       {
         id: 'evt_esc_demo_logi_03_4',
@@ -458,8 +489,7 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
         action: 'DISPUTE_OPENED',
         detail:
           'Settlement frozen and escalated to EscrowLink Arbiter. Reason: "2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release."',
-        txHash: '0xc194d2f78a3b6e04',
       },
-    ],
+    ]),
   },
 ];

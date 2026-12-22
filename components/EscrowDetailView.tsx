@@ -20,6 +20,11 @@ import {
   Truck,
   Undo2,
 } from 'lucide-react';
+import {
+  GENESIS_PREV_HASH,
+  shortHash,
+  verifyAuditChain,
+} from '@/lib/crypto';
 import { formatMoney, type EscrowAction } from '@/lib/escrow-engine';
 import type {
   ActorView,
@@ -147,7 +152,11 @@ const COPY = {
     colAction: 'Événement',
     colActor: 'Acteur',
     colDetail: 'Détail',
-    colHash: 'Empreinte Tx',
+    colHash: 'Empreinte SHA-256',
+    chainVerified: 'Chaîne SHA-256 vérifiée',
+    chainBroken: 'Chaîne altérée',
+    chainEvents: 'événements',
+    genesisPrev: 'Genèse',
     copied: 'Copié',
     successMsg: 'Transition enregistrée et scellée dans le registre.',
   },
@@ -215,7 +224,11 @@ const COPY = {
     colAction: 'Event',
     colActor: 'Actor',
     colDetail: 'Detail',
-    colHash: 'Tx Hash',
+    colHash: 'SHA-256 Digest',
+    chainVerified: 'SHA-256 Chain Verified',
+    chainBroken: 'Chain Tampered',
+    chainEvents: 'events',
+    genesisPrev: 'Genesis',
     copied: 'Copied',
     successMsg: 'State transition recorded and sealed in the audit ledger.',
   },
@@ -270,6 +283,7 @@ export function EscrowDetailView({
   const statusMeta = STATUS_META[transaction.status];
   const currentStep = getStepIndex(transaction.status);
   const RailIcon = transaction.paymentRail === 'card_stripe' ? CreditCard : Smartphone;
+  const chainStatus = verifyAuditChain(transaction.id, transaction.events);
 
   const executeTransition = (
     action: EscrowAction,
@@ -833,17 +847,41 @@ export function EscrowDetailView({
 
       {/* Immutable Audit Trail Table */}
       <div className="overflow-hidden rounded-xl border border-[#E2E8F0] bg-[#FFFFFF]">
-        <div className="border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-3.5">
-          <h2 className="text-sm font-semibold text-[#0B1220]">
-            {t.auditTitle}
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-500">{t.auditSub}</p>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-[#0B1220]">
+              {t.auditTitle}
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">{t.auditSub}</p>
+          </div>
+          <span
+            title={chainStatus.valid ? chainStatus.headHash : chainStatus.reason}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold tabular-nums ${
+              chainStatus.valid
+                ? 'border-released/30 bg-released-soft text-released'
+                : 'border-dispute/30 bg-dispute-soft text-dispute'
+            }`}
+          >
+            {chainStatus.valid ? (
+              <>
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>
+                  {t.chainVerified} ({chainStatus.eventCount})
+                </span>
+              </>
+            ) : (
+              <>
+                <ShieldAlert className="h-3.5 w-3.5" />
+                <span>{t.chainBroken}</span>
+              </>
+            )}
+          </span>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-[#E2E8F0] bg-[#FFFFFF] text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
+              <tr className="border-b border-[#E2E8F0] bg-[#FFFFFF] text-xs font-semibold tracking-wide text-ink-muted uppercase">
                 <th className="px-5 py-3">{t.colTime}</th>
                 <th className="px-4 py-3">{t.colAction}</th>
                 <th className="px-4 py-3">{t.colActor}</th>
@@ -852,44 +890,57 @@ export function EscrowDetailView({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0]">
-              {transaction.events.map((event) => (
-                <tr key={event.id} className="hover:bg-[#F8FAFC]/70">
-                  <td className="whitespace-nowrap px-5 py-3 font-medium text-slate-600 tabular-nums">
-                    {formatTimestamp(event.timestamp, lang)}
-                  </td>
-                  <td className="whitespace-nowrap px-4 py-3">
-                    <span className="rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0B1220]">
-                      {event.action}
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-4 py-3 font-medium text-[#0B1220]">
-                    {event.actor}
-                  </td>
-                  <td className="max-w-md px-4 py-3 leading-relaxed text-slate-600">
-                    {event.detail}
-                  </td>
-                  <td className="whitespace-nowrap px-5 py-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleCopyHash(event.id, event.txHash)}
-                      title={event.txHash}
-                      className="inline-flex items-center gap-1.5 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[11px] text-slate-600 transition-colors hover:border-[#0F766E] hover:text-[#0F766E]"
-                    >
-                      {copiedHashId === event.id ? (
-                        <>
-                          <Check className="h-3 w-3 text-[#15803D]" />
-                          <span className="text-[#15803D]">{t.copied}</span>
-                        </>
-                      ) : (
-                        <>
-                          <span>{event.txHash}</span>
-                          <Copy className="print:hidden h-3 w-3 text-slate-400" />
-                        </>
-                      )}
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {transaction.events.map((event) => {
+                const fullHash = event.eventHash || event.txHash;
+                const prevLabel =
+                  event.prevHash === GENESIS_PREV_HASH
+                    ? t.genesisPrev
+                    : shortHash(event.prevHash, 6, 4);
+
+                return (
+                  <tr key={event.id} className="hover:bg-[#F8FAFC]/70">
+                    <td className="whitespace-nowrap px-5 py-3 font-medium text-slate-600 tabular-nums">
+                      {formatTimestamp(event.timestamp, lang)}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3">
+                      <span className="rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-mono text-xs font-semibold text-[#0B1220]">
+                        {event.action}
+                      </span>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 font-medium text-[#0B1220]">
+                      {event.actor}
+                    </td>
+                    <td className="max-w-md px-4 py-3 leading-relaxed text-slate-600">
+                      {event.detail}
+                    </td>
+                    <td className="whitespace-nowrap px-5 py-3 text-right">
+                      <div className="flex flex-col items-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyHash(event.id, fullHash)}
+                          title={`${fullHash}\nprev: ${event.prevHash || '—'}`}
+                          className="inline-flex items-center gap-1.5 rounded border border-border-hairline bg-canvas px-2 py-0.5 font-mono text-xs text-ink-muted tabular-nums transition-colors duration-150 hover:border-trust hover:text-trust focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust"
+                        >
+                          {copiedHashId === event.id ? (
+                            <>
+                              <Check className="h-3 w-3 text-released" />
+                              <span className="text-released">{t.copied}</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>{shortHash(fullHash)}</span>
+                              <Copy className="print:hidden h-3 w-3 text-ink-subtle" />
+                            </>
+                          )}
+                        </button>
+                        <span className="font-mono text-xs text-ink-muted tabular-nums">
+                          prev: {prevLabel}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

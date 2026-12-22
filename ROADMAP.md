@@ -3,7 +3,7 @@
 > Every task must satisfy `ARCHITECTURE.md` and pass `tsc --noEmit` + `next build` (and unit tests once configured) before checking `[x]` and pushing.
 
 - [x] [P1-Ledger] Créer le moteur comptable en partie double en unités mineures (`AccountCode`, `JournalEntry`, `TrialBalance Δ = 0`) — `lib/ledger.ts`, `lib/types.ts`
-- [ ] [P1-Ledger] Remplacer le pseudo-hash FNV-1a par un chaînage cryptographique SHA-256 (`prevHash → eventHash`) — `lib/crypto.ts`, `lib/escrow-engine.ts`
+- [x] [P1-Ledger] Remplacer le pseudo-hash FNV-1a par un chaînage cryptographique SHA-256 (`prevHash → eventHash`) — `lib/crypto.ts`, `lib/escrow-engine.ts`
 - [ ] [P1-Ledger] Intégrer les écritures doubles dans `transitionEscrow` et `computeSellerWallet` sans flottants — `lib/escrow-engine.ts`, `lib/ledger.ts`
 - [ ] [P1-Sec] Implémenter la garde `Idempotency-Key` (`200 replay` / `409 Conflict`) et le verrouillage anti-bruteforce 5 essais sur le Delivery PIN — `lib/idempotency.ts`, `app/api/escrow/route.ts`, `lib/escrow-engine.ts`
 - [ ] [P1-QA] Ajouter la suite de tests unitaires (`node --test`) prouvant conservation des fonds, FSM, PIN lockout et idempotence + CI GitHub Actions — `tests/escrow-ledger.test.mjs`, `package.json`, `.github/workflows/ci.yml`

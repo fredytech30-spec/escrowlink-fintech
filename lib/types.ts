@@ -88,10 +88,14 @@ export type TrialBalance = {
 
 export type AuditEvent = {
   id: string;
+  seq: number;
   timestamp: string;
   actor: string;
   action: string;
   detail: string;
+  prevHash: string;
+  eventHash: string;
+  /** Canonical alias of eventHash for backward compatibility. */
   txHash: string;
 };
 
