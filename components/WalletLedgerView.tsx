@@ -133,6 +133,7 @@ export function WalletLedgerView({
         (tx) =>
           tx.status === 'FUNDED' ||
           tx.status === 'SHIPPED' ||
+          tx.status === 'PARTIALLY_RELEASED' ||
           tx.status === 'DISPUTED'
       ).length,
     [currencyTransactions]
@@ -144,7 +145,7 @@ export function WalletLedgerView({
   );
 
   // Conservation-of-Funds invariant check:
-  // (effectiveAvailable + withdrawnTotal) + pendingEscrowBalance === total netSellerAmount of RELEASED + FUNDED + SHIPPED + DISPUTED
+  // (effectiveAvailable + withdrawnTotal) + pendingEscrowBalance === total netSellerAmount of RELEASED + FUNDED + SHIPPED + PARTIALLY_RELEASED + DISPUTED
   const conservationCheck = useMemo(() => {
     const expectedNet = currencyTransactions
       .filter(
@@ -152,6 +153,7 @@ export function WalletLedgerView({
           tx.status === 'RELEASED' ||
           tx.status === 'FUNDED' ||
           tx.status === 'SHIPPED' ||
+          tx.status === 'PARTIALLY_RELEASED' ||
           tx.status === 'DISPUTED'
       )
       .reduce((acc, tx) => acc + tx.netSellerAmount, 0);
@@ -615,6 +617,7 @@ export function WalletLedgerView({
                 const isHeld =
                   tx.status === 'FUNDED' ||
                   tx.status === 'SHIPPED' ||
+                  tx.status === 'PARTIALLY_RELEASED' ||
                   tx.status === 'DISPUTED';
                 const isRefunded = tx.status === 'REFUNDED';
 
@@ -685,9 +688,13 @@ export function WalletLedgerView({
                               ? isFr
                                 ? 'Gelé (Litige)'
                                 : 'Frozen (Dispute)'
-                              : isFr
-                                ? 'Cantonné'
-                                : 'Held in Vault'
+                              : tx.status === 'PARTIALLY_RELEASED'
+                                ? isFr
+                                  ? 'Libéré partiel'
+                                  : 'Partial Release'
+                                : isFr
+                                  ? 'Cantonné'
+                                  : 'Held in Vault'
                             : isRefunded
                               ? isFr
                                 ? 'Remboursé'

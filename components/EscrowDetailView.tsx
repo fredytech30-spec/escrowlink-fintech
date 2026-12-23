@@ -25,13 +25,21 @@ import {
   shortHash,
   verifyAuditChain,
 } from '@/lib/crypto';
-import { formatMoney, type EscrowAction } from '@/lib/escrow-engine';
+import {
+  formatMoney,
+  getActiveMilestone,
+  getMilestoneProgress,
+  isMilestoneEscrow,
+  type EscrowAction,
+} from '@/lib/escrow-engine';
+import { fromMinorUnits } from '@/lib/ledger';
 import { MAX_PIN_ATTEMPTS } from '@/lib/idempotency';
 import type {
   ActorView,
   EscrowStatus,
   EscrowTransaction,
   Lang,
+  MilestoneStatus,
   PaymentRail,
 } from '@/lib/types';
 
@@ -41,7 +49,7 @@ type EscrowDetailViewProps = {
   actorView: ActorView;
   onTransition: (
     action: EscrowAction,
-    payload?: { pin?: string; reason?: string }
+    payload?: { pin?: string; reason?: string; milestoneId?: string }
   ) => { ok: boolean; error?: string };
   onBack: () => void;
 };
@@ -70,6 +78,11 @@ const STATUS_META: Record<
     fr: 'Livré · En attente du PIN',
     en: 'Delivered · Awaiting PIN',
     badgeClass: 'border-[#0F766E]/30 bg-[#0F766E]/10 text-[#0F766E]',
+  },
+  PARTIALLY_RELEASED: {
+    fr: 'Libéré partiel · Jalon suivant actif',
+    en: 'Partially Released · Next Milestone',
+    badgeClass: 'border-trust/30 bg-trust-soft text-trust',
   },
   RELEASED: {
     fr: 'Fonds libérés au vendeur',
@@ -248,6 +261,7 @@ function getStepIndex(status: EscrowStatus): number {
     case 'CREATED':
       return 0;
     case 'FUNDED':
+    case 'PARTIALLY_RELEASED':
       return 1;
     case 'SHIPPED':
       return 2;
@@ -259,6 +273,42 @@ function getStepIndex(status: EscrowStatus): number {
       return 1;
   }
 }
+
+const MILESTONE_STATUS_LABEL: Record<
+  MilestoneStatus,
+  { fr: string; en: string; className: string }
+> = {
+  PENDING: {
+    fr: 'Planifié',
+    en: 'Scheduled',
+    className: 'border-border-hairline bg-canvas text-ink-muted',
+  },
+  FUNDED: {
+    fr: 'Cantonné',
+    en: 'Funded',
+    className: 'border-held/30 bg-held-soft text-amber-800',
+  },
+  SHIPPED: {
+    fr: 'Livré · PIN requis',
+    en: 'Delivered · PIN',
+    className: 'border-trust/30 bg-trust-soft text-trust',
+  },
+  RELEASED: {
+    fr: 'Libéré',
+    en: 'Released',
+    className: 'border-released/30 bg-released-soft text-released',
+  },
+  DISPUTED: {
+    fr: 'Litige',
+    en: 'Disputed',
+    className: 'border-dispute/30 bg-dispute-soft text-dispute',
+  },
+  REFUNDED: {
+    fr: 'Remboursé',
+    en: 'Refunded',
+    className: 'border-border-hairline bg-canvas text-ink-muted',
+  },
+};
 
 function formatTimestamp(iso: string, lang: Lang): string {
   const date = new Date(iso);
@@ -293,17 +343,36 @@ export function EscrowDetailView({
   const currentStep = getStepIndex(transaction.status);
   const RailIcon = transaction.paymentRail === 'card_stripe' ? CreditCard : Smartphone;
   const chainStatus = verifyAuditChain(transaction.id, transaction.events);
-  const pinAttempts = transaction.pinAttempts ?? 0;
+  const isMilestone = isMilestoneEscrow(transaction);
+  const activeMilestone = getActiveMilestone(transaction);
+  const milestoneProgress = getMilestoneProgress(transaction);
+  const activePin = activeMilestone?.deliveryPin ?? transaction.deliveryPin;
+  const pinAttempts = activeMilestone?.pinAttempts ?? transaction.pinAttempts ?? 0;
   const isPinLocked =
-    Boolean(transaction.pinLocked) || pinAttempts >= MAX_PIN_ATTEMPTS;
+    Boolean(activeMilestone ? activeMilestone.pinLocked : transaction.pinLocked) ||
+    pinAttempts >= MAX_PIN_ATTEMPTS;
   const remainingPinAttempts = Math.max(0, MAX_PIN_ATTEMPTS - pinAttempts);
+  const activeReleaseGross = activeMilestone
+    ? fromMinorUnits(activeMilestone.amountMinor, transaction.currency)
+    : transaction.amount;
+  const activeReleaseNet = activeMilestone
+    ? fromMinorUnits(activeMilestone.netMinor, transaction.currency)
+    : transaction.netSellerAmount;
+  const remainingVaultMajor = fromMinorUnits(
+    milestoneProgress.remainingGrossMinor,
+    transaction.currency
+  );
 
   const executeTransition = (
     action: EscrowAction,
-    payload?: { pin?: string; reason?: string }
+    payload?: { pin?: string; reason?: string; milestoneId?: string }
   ) => {
     setFeedback(null);
-    const result = onTransition(action, payload);
+    const mergedPayload =
+      isMilestone && activeMilestone && !payload?.milestoneId
+        ? { ...payload, milestoneId: activeMilestone.id }
+        : payload;
+    const result = onTransition(action, mergedPayload);
     if (!result.ok) {
       setFeedback({
         type: 'error',
@@ -551,11 +620,16 @@ export function EscrowDetailView({
                   </div>
                 )}
 
-                {transaction.status === 'FUNDED' && (
+                {(transaction.status === 'FUNDED' ||
+                  transaction.status === 'PARTIALLY_RELEASED') && (
                   <div className="space-y-4">
                     <div className="flex items-start gap-2.5 rounded-lg border border-[#D97706]/30 bg-[#D97706]/5 p-3.5 text-xs text-[#0B1220]">
                       <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
-                      <p>{t.waitingShip}</p>
+                      <p>
+                        {isMilestone && activeMilestone
+                          ? `${t.waitingShip} (${lang === 'fr' ? 'Jalon' : 'Milestone'} ${activeMilestone.index}/${milestoneProgress.totalCount}: ${activeMilestone.title} · ${activeMilestone.percentage}%)`
+                          : t.waitingShip}
+                      </p>
                     </div>
                     {!showDisputeForm ? (
                       <button
@@ -637,14 +711,18 @@ export function EscrowDetailView({
                         {/* Demo PIN Hint for Buyer Only */}
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E2E8F0] bg-white px-3 py-2">
                           <div className="flex items-center gap-2 text-xs">
-                            <span className="text-slate-500">{t.pinHintLabel}</span>
+                            <span className="text-slate-500">
+                              {isMilestone && activeMilestone
+                                ? `${t.pinHintLabel} (${lang === 'fr' ? 'Jalon' : 'Milestone'} ${activeMilestone.index})`
+                                : t.pinHintLabel}
+                            </span>
                             <span className="font-mono text-sm font-bold tracking-[0.2em] text-[#0F766E] tabular-nums">
-                              {transaction.deliveryPin}
+                              {activePin}
                             </span>
                           </div>
                           <button
                             type="button"
-                            onClick={() => setPinInput(transaction.deliveryPin)}
+                            onClick={() => setPinInput(activePin)}
                             className="rounded-md border border-[#0F766E]/30 bg-[#0F766E]/5 px-2 py-0.5 text-xs font-semibold text-[#0F766E] transition-colors duration-150 hover:bg-[#0F766E]/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust"
                           >
                             {t.fillPin}
@@ -672,7 +750,9 @@ export function EscrowDetailView({
                             className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#15803D] px-4 py-2 text-xs font-semibold text-white transition-colors duration-150 hover:bg-[#166534] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-released"
                           >
                             <CheckCircle2 className="h-4 w-4" />
-                            {t.releaseBtn}
+                            {isMilestone && activeMilestone
+                              ? `${t.releaseBtn} (${formatMoney(activeReleaseGross, transaction.currency)})`
+                              : t.releaseBtn}
                           </button>
                         </div>
                       </div>
@@ -753,7 +833,8 @@ export function EscrowDetailView({
                   </div>
                 )}
 
-                {transaction.status === 'FUNDED' && (
+                {(transaction.status === 'FUNDED' ||
+                  transaction.status === 'PARTIALLY_RELEASED') && (
                   <div className="space-y-3">
                     <p className="text-xs leading-relaxed text-slate-600">
                       {t.sellerShipDesc}
@@ -764,7 +845,9 @@ export function EscrowDetailView({
                       className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#0D635C]"
                     >
                       <Truck className="h-4 w-4" />
-                      {t.sellerShipBtn}
+                      {isMilestone && activeMilestone
+                        ? `${t.sellerShipBtn} · ${lang === 'fr' ? 'Jalon' : 'Milestone'} ${activeMilestone.index}/${milestoneProgress.totalCount}`
+                        : t.sellerShipBtn}
                     </button>
                   </div>
                 )}
@@ -776,6 +859,7 @@ export function EscrowDetailView({
                 )}
 
                 {(transaction.status === 'FUNDED' ||
+                  transaction.status === 'PARTIALLY_RELEASED' ||
                   transaction.status === 'SHIPPED') && (
                   <div className="flex items-start justify-between gap-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
                     <div className="flex items-start gap-2.5">
@@ -841,10 +925,7 @@ export function EscrowDetailView({
                       >
                         <CheckCircle2 className="h-4 w-4" />
                         {t.resolveSellerBtn} (
-                        {formatMoney(
-                          transaction.netSellerAmount,
-                          transaction.currency
-                        )}
+                        {formatMoney(activeReleaseNet, transaction.currency)}
                         )
                       </button>
                       <button
@@ -854,7 +935,11 @@ export function EscrowDetailView({
                       >
                         <Undo2 className="h-4 w-4" />
                         {t.refundBuyerBtn} (
-                        {formatMoney(transaction.amount, transaction.currency)})
+                        {formatMoney(
+                          isMilestone ? remainingVaultMajor : transaction.amount,
+                          transaction.currency
+                        )}
+                        )
                       </button>
                     </div>
                   </div>
@@ -882,6 +967,69 @@ export function EscrowDetailView({
           </div>
         </div>
       </div>
+
+      {/* Staged Milestones Schedule */}
+      {isMilestone && transaction.milestones && (
+        <div className="rounded-xl border border-border-hairline bg-surface p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-hairline pb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                {lang === 'fr'
+                  ? 'Échéancier des Jalons Protégés'
+                  : 'Staged Milestone Schedule'}
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                {lang === 'fr'
+                  ? 'Libération partielle par code PIN dédié à chaque jalon.'
+                  : 'Partial vault release gated by a dedicated 6-digit PIN per milestone.'}
+              </p>
+            </div>
+            <span className="rounded-full border border-border-hairline bg-canvas px-2.5 py-0.5 text-xs font-semibold text-ink tabular-nums">
+              {milestoneProgress.completionPercentage}%{' '}
+              {lang === 'fr' ? 'libéré' : 'released'} ·{' '}
+              {milestoneProgress.releasedCount}/{milestoneProgress.totalCount}
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+            {transaction.milestones.map((ms) => {
+              const badge = MILESTONE_STATUS_LABEL[ms.status];
+              const isCurrent = activeMilestone?.id === ms.id;
+              return (
+                <div
+                  key={ms.id}
+                  className={`rounded-lg border p-3.5 transition-colors duration-150 ${
+                    isCurrent
+                      ? 'border-trust/40 bg-trust-soft/40'
+                      : 'border-border-hairline bg-canvas'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-ink-muted tabular-nums">
+                      #{ms.index} · {ms.percentage}%
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${badge.className}`}
+                    >
+                      {lang === 'fr' ? badge.fr : badge.en}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-xs font-semibold text-ink">
+                    {ms.title}
+                  </p>
+                  <p className="mt-1 text-sm font-bold text-ink tabular-nums">
+                    {formatMoney(ms.amount, transaction.currency)}
+                  </p>
+                  <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
+                    {lang === 'fr' ? 'Net :' : 'Net:'}{' '}
+                    {formatMoney(ms.netSellerAmount, transaction.currency)}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Immutable Audit Trail Table */}
       <div className="overflow-hidden rounded-xl border border-[#E2E8F0] bg-[#FFFFFF]">

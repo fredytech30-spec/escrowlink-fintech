@@ -283,6 +283,39 @@ export function createPinAttemptGuard(): PinAttemptGuard {
 
   return {
     hydrateTransaction(tx: EscrowTransaction): EscrowTransaction {
+      if (Array.isArray(tx.milestones) && tx.milestones.length > 0) {
+        let changed = false;
+        const hydratedMilestones = tx.milestones.map((ms) => {
+          const stored = records.get(`${tx.id}:ms:${ms.id}`);
+          if (!stored) return ms;
+          const clientAttempts = Math.max(0, ms.pinAttempts ?? 0);
+          const pinAttempts = Math.max(clientAttempts, stored.pinAttempts);
+          const pinLocked =
+            Boolean(ms.pinLocked) ||
+            stored.pinLocked ||
+            pinAttempts >= MAX_PIN_ATTEMPTS;
+          changed = true;
+          return {
+            ...ms,
+            pinAttempts,
+            pinLocked,
+            pinLockedAt: ms.pinLockedAt ?? stored.pinLockedAt,
+          };
+        });
+
+        if (!changed) return tx;
+        const activeShipped = hydratedMilestones.find(
+          (m) => m.status === 'SHIPPED'
+        );
+        return {
+          ...tx,
+          milestones: hydratedMilestones,
+          pinAttempts: activeShipped ? activeShipped.pinAttempts : tx.pinAttempts,
+          pinLocked: activeShipped ? activeShipped.pinLocked : tx.pinLocked,
+          pinLockedAt: activeShipped ? activeShipped.pinLockedAt : tx.pinLockedAt,
+        };
+      }
+
       const stored = records.get(tx.id);
       if (!stored) return tx;
 
@@ -302,6 +335,29 @@ export function createPinAttemptGuard(): PinAttemptGuard {
     },
 
     syncFromTransaction(tx: EscrowTransaction): void {
+      if (Array.isArray(tx.milestones) && tx.milestones.length > 0) {
+        for (const ms of tx.milestones) {
+          const key = `${tx.id}:ms:${ms.id}`;
+          const existing = records.get(key);
+          const txAttempts = Math.max(0, ms.pinAttempts ?? 0);
+          const pinAttempts = Math.max(existing?.pinAttempts ?? 0, txAttempts);
+          const pinLocked =
+            Boolean(ms.pinLocked) ||
+            Boolean(existing?.pinLocked) ||
+            pinAttempts >= MAX_PIN_ATTEMPTS;
+          const pinLockedAt = ms.pinLockedAt ?? existing?.pinLockedAt;
+
+          if (pinAttempts > 0 || pinLocked) {
+            records.set(key, {
+              pinAttempts,
+              pinLocked,
+              pinLockedAt,
+            });
+          }
+        }
+        return;
+      }
+
       const existing = records.get(tx.id);
       const txAttempts = Math.max(0, tx.pinAttempts ?? 0);
       const pinAttempts = Math.max(existing?.pinAttempts ?? 0, txAttempts);

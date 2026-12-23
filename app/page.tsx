@@ -24,9 +24,13 @@ import { WalletLedgerView } from '@/components/WalletLedgerView';
 import {
   SAMPLE_TRANSACTIONS,
   formatMoney,
+  getMilestoneProgress,
+  getRemainingVaultMinor,
+  isMilestoneEscrow,
   transitionEscrow,
   type EscrowAction,
 } from '@/lib/escrow-engine';
+import { fromMinorUnits } from '@/lib/ledger';
 import type {
   ActorView,
   Currency,
@@ -59,6 +63,11 @@ const STATUS_BADGE: Record<
     en: 'Delivered · PIN Required',
     className: 'border-[#0F766E]/30 bg-[#F0FDFA] text-[#0F766E]',
   },
+  PARTIALLY_RELEASED: {
+    fr: 'Libéré partiel · Jalons',
+    en: 'Partial Release · Staged',
+    className: 'border-trust/30 bg-trust-soft text-trust',
+  },
   RELEASED: {
     fr: 'Libéré',
     en: 'Released',
@@ -83,7 +92,12 @@ const RAIL_LABELS: Record<PaymentRail, string> = {
 };
 
 function isActiveStatus(status: EscrowStatus): boolean {
-  return status === 'CREATED' || status === 'FUNDED' || status === 'SHIPPED';
+  return (
+    status === 'CREATED' ||
+    status === 'FUNDED' ||
+    status === 'SHIPPED' ||
+    status === 'PARTIALLY_RELEASED'
+  );
 }
 
 function isCompletedStatus(status: EscrowStatus): boolean {
@@ -152,35 +166,21 @@ export default function EscrowLinkApp() {
       isCompletedStatus(tx.status)
     ).length;
 
-    const lockedXaf = transactions
-      .filter(
-        (tx) =>
-          tx.currency === 'XAF' &&
-          (tx.status === 'FUNDED' ||
-            tx.status === 'SHIPPED' ||
-            tx.status === 'DISPUTED')
-      )
-      .reduce((acc, tx) => acc + tx.amount, 0);
+    const sumLockedMinor = (curr: Currency) =>
+      transactions
+        .filter(
+          (tx) =>
+            tx.currency === curr &&
+            (tx.status === 'FUNDED' ||
+              tx.status === 'SHIPPED' ||
+              tx.status === 'PARTIALLY_RELEASED' ||
+              tx.status === 'DISPUTED')
+        )
+        .reduce((acc, tx) => acc + getRemainingVaultMinor(tx), 0);
 
-    const lockedEur = transactions
-      .filter(
-        (tx) =>
-          tx.currency === 'EUR' &&
-          (tx.status === 'FUNDED' ||
-            tx.status === 'SHIPPED' ||
-            tx.status === 'DISPUTED')
-      )
-      .reduce((acc, tx) => acc + tx.amount, 0);
-
-    const lockedUsd = transactions
-      .filter(
-        (tx) =>
-          tx.currency === 'USD' &&
-          (tx.status === 'FUNDED' ||
-            tx.status === 'SHIPPED' ||
-            tx.status === 'DISPUTED')
-      )
-      .reduce((acc, tx) => acc + tx.amount, 0);
+    const lockedXaf = fromMinorUnits(sumLockedMinor('XAF'), 'XAF');
+    const lockedEur = fromMinorUnits(sumLockedMinor('EUR'), 'EUR');
+    const lockedUsd = fromMinorUnits(sumLockedMinor('USD'), 'USD');
 
     return {
       totalCount: transactions.length,
@@ -229,7 +229,7 @@ export default function EscrowLinkApp() {
   function handleTransition(
     txId: string,
     action: EscrowAction,
-    payload?: { pin?: string; reason?: string }
+    payload?: { pin?: string; reason?: string; milestoneId?: string }
   ): { ok: boolean; error?: string } {
     const target = transactions.find((tx) => tx.id === txId);
     if (!target) {
@@ -588,6 +588,15 @@ export default function EscrowLinkApp() {
                               <RailIcon className="h-3 w-3 text-[#0F766E]" />
                               {RAIL_LABELS[tx.paymentRail]}
                             </span>
+                            {isMilestoneEscrow(tx) && (() => {
+                              const msProgress = getMilestoneProgress(tx);
+                              return (
+                                <span className="inline-flex items-center rounded-full border border-border-hairline bg-canvas px-2 py-0.5 text-xs font-semibold text-ink tabular-nums">
+                                  {msProgress.releasedCount}/{msProgress.totalCount}{' '}
+                                  {isFr ? 'jalons' : 'milestones'}
+                                </span>
+                              );
+                            })()}
                           </div>
 
                           <p className="truncate text-sm font-semibold text-[#0B1220] group-hover:text-[#0F766E]">

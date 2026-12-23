@@ -7,7 +7,7 @@
 - [x] [P1-Ledger] Intégrer les écritures doubles dans `transitionEscrow` et `computeSellerWallet` sans flottants — `lib/escrow-engine.ts`, `lib/ledger.ts`
 - [x] [P1-Sec] Implémenter la garde `Idempotency-Key` (`200 replay` / `409 Conflict`) et le verrouillage anti-bruteforce 5 essais sur le Delivery PIN — `lib/idempotency.ts`, `app/api/escrow/route.ts`, `lib/escrow-engine.ts`
 - [x] [P1-QA] Ajouter la suite de tests unitaires (`node --test`) prouvant conservation des fonds, FSM, PIN lockout et idempotence + CI GitHub Actions — `tests/escrow-ledger.test.mjs`, `package.json`, `.github/workflows/ci.yml`
-- [ ] [P2-Milestones] Supporter le Multi-Milestone Staged Escrow (jalons %, PIN par jalon, libération partielle et écritures doubles proportionnelles) — `lib/types.ts`, `lib/escrow-engine.ts`
+- [x] [P2-Milestones] Supporter le Multi-Milestone Staged Escrow (jalons %, PIN par jalon, libération partielle et écritures doubles proportionnelles) — `lib/types.ts`, `lib/escrow-engine.ts`
 - [ ] [P2-Milestones] Ajouter le sélecteur Paiement Unique vs Jalons (30/40/30) avec validation somme = 100 % dans `CreateEscrowModal.tsx` — `components/CreateEscrowModal.tsx`
 - [ ] [P2-Expiry] Implémenter le moteur d'expiration SLA (`72h`, `evaluateExpiredEscrows`, auto-remboursement atomique + simulateur `+72h`) — `lib/expiry-engine.ts`, `lib/escrow-engine.ts`
 - [ ] [P2-FX] Créer le moteur FX `XAF ↔ EUR ↔ USD` (parité BEAC `655.957`, spread transparent `45 bps`, comparateur bancaire) — `lib/fx-engine.ts`

@@ -187,6 +187,102 @@ export function computeFeeSplitMinor(
   return { grossMinor, feeMinor, netMinor };
 }
 
+export type MilestoneAllocationMinor = {
+  percentage: number;
+  grossMinor: number;
+  feeMinor: number;
+  netMinor: number;
+};
+
+function distributeByLargestRemainder(
+  totalMinor: number,
+  weights: readonly number[],
+  weightSum: number
+): number[] {
+  if (weights.length === 0) return [];
+  if (totalMinor === 0 || weightSum <= 0) {
+    return weights.map(() => 0);
+  }
+
+  const totalBig = BigInt(totalMinor);
+  const weightSumBig = BigInt(weightSum);
+  const alloc = new Array<number>(weights.length);
+  const remainders: { index: number; remainder: bigint }[] = [];
+  let allocated = 0;
+
+  for (let i = 0; i < weights.length; i += 1) {
+    const raw = totalBig * BigInt(weights[i]);
+    const quotient = Number(raw / weightSumBig);
+    alloc[i] = quotient;
+    allocated += quotient;
+    remainders.push({ index: i, remainder: raw % weightSumBig });
+  }
+
+  const leftover = totalMinor - allocated;
+  if (leftover > 0) {
+    remainders.sort((a, b) => {
+      if (a.remainder > b.remainder) return -1;
+      if (a.remainder < b.remainder) return 1;
+      return a.index - b.index;
+    });
+    for (let k = 0; k < leftover; k += 1) {
+      alloc[remainders[k].index] += 1;
+    }
+  }
+
+  return alloc;
+}
+
+/**
+ * Allocates `grossMinor` and contract `feeMinor` proportionally across integer milestone
+ * percentages (summing to 100%) using BigInt Hamilton largest-remainder arithmetic so that:
+ * - sum(grossMinor) === contract grossMinor
+ * - sum(feeMinor) === contract feeMinor
+ * - sum(netMinor) === contract netMinor
+ * - feeMinor + netMinor === grossMinor for every milestone
+ */
+export function allocateMilestoneAmountsMinor(
+  grossMinor: number,
+  percentages: readonly number[],
+  feeBps: number = DEFAULT_FEE_BPS
+): MilestoneAllocationMinor[] {
+  assertMinorAmount(grossMinor, 'grossMinor');
+  if (!Array.isArray(percentages) || percentages.length === 0) {
+    throw new LedgerInvariantError('At least one milestone percentage is required.');
+  }
+
+  let pctSum = 0;
+  for (let i = 0; i < percentages.length; i += 1) {
+    const pct = percentages[i];
+    if (!Number.isSafeInteger(pct) || pct <= 0 || pct > 100) {
+      throw new LedgerInvariantError(
+        `Milestone ${i + 1} percentage must be an integer between 1 and 100; received ${String(pct)}.`
+      );
+    }
+    pctSum += pct;
+  }
+  if (pctSum !== 100) {
+    throw new LedgerInvariantError(
+      `Milestone percentages must sum to 100%; received ${pctSum}%.`
+    );
+  }
+
+  const { feeMinor: totalFeeMinor } = computeFeeSplitMinor(grossMinor, feeBps);
+  const grossAlloc = distributeByLargestRemainder(grossMinor, percentages, 100);
+  const feeAlloc = distributeByLargestRemainder(totalFeeMinor, grossAlloc, grossMinor);
+
+  return percentages.map((pct, idx) => {
+    const mGross = grossAlloc[idx];
+    const mFee = Math.min(mGross, feeAlloc[idx]);
+    return {
+      percentage: pct,
+      grossMinor: mGross,
+      feeMinor: mFee,
+      netMinor: mGross - mFee,
+    };
+  });
+}
+
 export type PostingInput = {
   account: AccountCode;
   direction: PostingDirection;
@@ -398,7 +494,8 @@ export function postReleaseEntry(
   ctx: LifecycleEntryContext,
   grossMinor: number,
   netSellerMinor: number,
-  feeMinor: number
+  feeMinor: number,
+  milestoneLabel?: string
 ): JournalEntry {
   assertMinorAmount(grossMinor, 'grossMinor');
   assertMinorAmount(netSellerMinor, 'netSellerMinor', { allowZero: true });
@@ -428,10 +525,11 @@ export function postReleaseEntry(
     });
   }
 
+  const prefix = milestoneLabel ? `[${milestoneLabel}] ` : '';
   return createJournalEntry({
     ...ctx,
     entryType: 'ESCROW_RELEASE',
-    description: `Release ${formatMinorMoney(netSellerMinor, ctx.currency)} to seller (fee ${formatMinorMoney(feeMinor, ctx.currency)}).`,
+    description: `${prefix}Release ${formatMinorMoney(netSellerMinor, ctx.currency)} to seller (fee ${formatMinorMoney(feeMinor, ctx.currency)}).`,
     postings,
   });
 }
@@ -662,6 +760,7 @@ export function deriveCanonicalLedgerEntries(
     | 'createdAt'
     | 'disputeReason'
     | 'events'
+    | 'milestones'
   >
 ): JournalEntry[] {
   const { grossMinor, feeMinor, netMinor } = resolveTransactionAmountsMinor(tx);
@@ -686,6 +785,55 @@ export function deriveCanonicalLedgerEntries(
       tx.paymentRail
     ),
   ];
+
+  const milestones = Array.isArray(tx.milestones) ? tx.milestones : [];
+  if (milestones.length > 0) {
+    let releasedGrossTotal = 0;
+    for (const ms of milestones) {
+      if (ms.status === 'RELEASED') {
+        releasedGrossTotal += ms.amountMinor;
+        entries.push(
+          postReleaseEntry(
+            {
+              id: `je_${tx.id}_${entries.length + 1}`,
+              transactionId: tx.id,
+              reference: tx.reference,
+              currency: tx.currency,
+              timestamp: ms.releasedAt ?? tx.createdAt,
+            },
+            ms.amountMinor,
+            ms.netMinor,
+            ms.feeMinor,
+            `Milestone ${ms.index}/${milestones.length} (${ms.percentage}%)`
+          )
+        );
+      }
+    }
+
+    if (tx.status === 'REFUNDED') {
+      const remainingRefundMinor = grossMinor - releasedGrossTotal;
+      if (remainingRefundMinor > 0) {
+        const refundedAt =
+          events.find((ev) => ev.action === 'BUYER_REFUNDED')?.timestamp ??
+          tx.createdAt;
+        entries.push(
+          postRefundEntry(
+            {
+              id: `je_${tx.id}_${entries.length + 1}`,
+              transactionId: tx.id,
+              reference: tx.reference,
+              currency: tx.currency,
+              timestamp: refundedAt,
+            },
+            remainingRefundMinor,
+            tx.disputeReason || 'Escrow refunded to buyer'
+          )
+        );
+      }
+    }
+
+    return entries;
+  }
 
   if (tx.status === 'RELEASED') {
     const releasedAt =

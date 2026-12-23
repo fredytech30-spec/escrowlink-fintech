@@ -8,9 +8,52 @@ export type EscrowStatus =
   | 'CREATED'
   | 'FUNDED'
   | 'SHIPPED'
+  | 'PARTIALLY_RELEASED'
   | 'RELEASED'
   | 'DISPUTED'
   | 'REFUNDED';
+
+export type MilestoneStatus =
+  | 'PENDING'
+  | 'FUNDED'
+  | 'SHIPPED'
+  | 'RELEASED'
+  | 'DISPUTED'
+  | 'REFUNDED';
+
+export type EscrowMode = 'SINGLE' | 'MILESTONE';
+
+export type EscrowMilestoneInput = {
+  title: string;
+  /** Integer percentage weight (1..100); all milestones must sum to 100. */
+  percentage: number;
+};
+
+export type EscrowMilestone = {
+  id: string;
+  /** 1-based sequence index. */
+  index: number;
+  title: string;
+  percentage: number;
+  /** Exact proportional amounts in integer minor units. */
+  amountMinor: number;
+  feeMinor: number;
+  netMinor: number;
+  /** Major-unit display equivalents derived from minor units. */
+  amount: number;
+  feeAmount: number;
+  netSellerAmount: number;
+  status: MilestoneStatus;
+  /** Distinct 6-digit buyer Delivery PIN scoped to this milestone. */
+  deliveryPin: string;
+  pinAttempts: number;
+  pinLocked: boolean;
+  pinLockedAt?: string;
+  shippedAt?: string;
+  releasedAt?: string;
+  refundedAt?: string;
+  disputeReason?: string;
+};
 
 export type PaymentRail = 'mtn_momo' | 'orange_money' | 'card_stripe';
 
@@ -122,6 +165,8 @@ export type EscrowTransaction = {
   disputeReason?: string;
   events: AuditEvent[];
   ledgerEntries?: JournalEntry[];
+  escrowMode?: EscrowMode;
+  milestones?: EscrowMilestone[];
 };
 
 export type WalletSummary = {

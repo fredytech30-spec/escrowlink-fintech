@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import {
   createEscrowTransaction,
   transitionEscrow,
+  validateMilestoneInputs,
   type CreateEscrowInput,
   type EscrowAction,
   type TransitionPayload,
@@ -14,6 +15,8 @@ import {
 } from '@/lib/idempotency';
 import type {
   Currency,
+  EscrowMilestoneInput,
+  EscrowMode,
   EscrowTransaction,
   PaymentRail,
 } from '@/lib/types';
@@ -107,6 +110,45 @@ function parseCreateInput(
     };
   }
 
+  let escrowMode: EscrowMode = 'SINGLE';
+  let milestones: EscrowMilestoneInput[] | undefined;
+  const rawMode = source.escrowMode;
+  if (rawMode !== undefined && rawMode !== 'SINGLE' && rawMode !== 'MILESTONE') {
+    return {
+      ok: false,
+      error: 'escrowMode must be SINGLE or MILESTONE.',
+    };
+  }
+
+  if (rawMode === 'MILESTONE' || source.milestones !== undefined) {
+    if (!Array.isArray(source.milestones)) {
+      return {
+        ok: false,
+        error: 'Milestones must be an array of { title, percentage } objects.',
+      };
+    }
+    const parsedMilestones: EscrowMilestoneInput[] = source.milestones.map((item) => {
+      if (!isRecord(item)) {
+        return { title: '', percentage: NaN };
+      }
+      return {
+        title: typeof item.title === 'string' ? item.title : '',
+        percentage:
+          typeof item.percentage === 'number'
+            ? item.percentage
+            : typeof item.percentage === 'string'
+              ? Number(item.percentage)
+              : NaN,
+      };
+    });
+    const msCheck = validateMilestoneInputs(parsedMilestones);
+    if (!msCheck.ok) {
+      return { ok: false, error: msCheck.error };
+    }
+    escrowMode = 'MILESTONE';
+    milestones = msCheck.normalized;
+  }
+
   return {
     ok: true,
     data: {
@@ -117,6 +159,8 @@ function parseCreateInput(
       amount,
       currency: source.currency,
       paymentRail: source.paymentRail,
+      escrowMode,
+      ...(milestones ? { milestones } : {}),
     },
   };
 }
@@ -127,6 +171,7 @@ function parseTransitionPayload(raw: unknown): TransitionPayload | undefined {
     pin: typeof raw.pin === 'string' ? raw.pin : undefined,
     reason: typeof raw.reason === 'string' ? raw.reason : undefined,
     actorName: typeof raw.actorName === 'string' ? raw.actorName : undefined,
+    milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : undefined,
   };
 }
 

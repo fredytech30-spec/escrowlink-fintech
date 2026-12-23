@@ -8,6 +8,7 @@ import { MAX_PIN_ATTEMPTS, constantTimePinEqual } from './idempotency.ts';
 import {
   DEFAULT_FEE_BPS,
   LedgerInvariantError,
+  allocateMilestoneAmountsMinor,
   computeFeeSplitMinor,
   computeTrialBalance,
   formatMinorMoney,
@@ -23,6 +24,9 @@ import {
 import type {
   AuditEvent,
   Currency,
+  EscrowMilestone,
+  EscrowMilestoneInput,
+  EscrowMode,
   EscrowStatus,
   EscrowTransaction,
   JournalEntry,
@@ -32,6 +36,14 @@ import type {
 } from './types';
 
 export const ESCROW_FEE_RATE = DEFAULT_FEE_BPS / 10_000;
+export const MIN_MILESTONES = 2;
+export const MAX_MILESTONES = 10;
+
+export const DEFAULT_MILESTONE_PRESET: readonly EscrowMilestoneInput[] = [
+  { title: 'Acompte & Démarrage', percentage: 30 },
+  { title: 'Livraison Intermédiaire', percentage: 40 },
+  { title: 'Recette Finale', percentage: 30 },
+];
 
 export type EscrowAction =
   | 'FUND'
@@ -49,26 +61,48 @@ export type CreateEscrowInput = {
   amount: number;
   currency: Currency;
   paymentRail: PaymentRail;
+  escrowMode?: EscrowMode;
+  milestones?: EscrowMilestoneInput[];
 };
 
 export type TransitionPayload = {
   pin?: string;
   reason?: string;
   actorName?: string;
+  milestoneId?: string;
 };
 
 export type TransitionCode =
   | PinGuardErrorCode
   | 'ALREADY_IN_STATE'
   | 'INVALID_TRANSITION'
-  | 'DISPUTE_REASON_REQUIRED';
+  | 'DISPUTE_REASON_REQUIRED'
+  | 'MILESTONE_NOT_FOUND';
 
 export type TransitionResult = {
   ok: boolean;
   error?: string;
   code?: TransitionCode;
   remainingAttempts?: number;
+  milestoneId?: string;
   transaction: EscrowTransaction;
+};
+
+export type MilestoneProgressSummary = {
+  isMilestone: boolean;
+  totalCount: number;
+  releasedCount: number;
+  shippedCount: number;
+  refundedCount: number;
+  disputedCount: number;
+  remainingCount: number;
+  releasedGrossMinor: number;
+  remainingGrossMinor: number;
+  releasedNetMinor: number;
+  remainingNetMinor: number;
+  releasedFeeMinor: number;
+  remainingFeeMinor: number;
+  completionPercentage: number;
 };
 
 /**
@@ -82,6 +116,176 @@ function sha256Uint32(seed: string): number {
 function buildDeterministicPin(seed: string): string {
   const raw = sha256Uint32(`pin:${seed}`) % 900000;
   return String(raw + 100000);
+}
+
+function buildUniqueMilestonePin(seed: string, usedPins: Set<string>): string {
+  let salt = 0;
+  while (true) {
+    const candidate = buildDeterministicPin(
+      salt === 0 ? seed : `${seed}:salt:${salt}`
+    );
+    if (!usedPins.has(candidate)) {
+      usedPins.add(candidate);
+      return candidate;
+    }
+    salt += 1;
+  }
+}
+
+export function validateMilestoneInputs(
+  milestones: readonly EscrowMilestoneInput[]
+):
+  | { ok: true; normalized: EscrowMilestoneInput[] }
+  | { ok: false; error: string } {
+  if (!Array.isArray(milestones) || milestones.length < MIN_MILESTONES) {
+    return {
+      ok: false,
+      error: `Multi-milestone escrow requires at least ${MIN_MILESTONES} milestones.`,
+    };
+  }
+  if (milestones.length > MAX_MILESTONES) {
+    return {
+      ok: false,
+      error: `Multi-milestone escrow supports at most ${MAX_MILESTONES} milestones.`,
+    };
+  }
+
+  const normalized: EscrowMilestoneInput[] = [];
+  let sum = 0;
+
+  for (let i = 0; i < milestones.length; i += 1) {
+    const item = milestones[i];
+    const title = typeof item?.title === 'string' ? item.title.trim() : '';
+    if (title.length < 2) {
+      return {
+        ok: false,
+        error: `Milestone #${i + 1} title must be at least 2 characters.`,
+      };
+    }
+
+    const percentage = Number(item?.percentage);
+    if (!Number.isSafeInteger(percentage) || percentage < 1 || percentage > 100) {
+      return {
+        ok: false,
+        error: `Milestone #${i + 1} (${title}) percentage must be an integer between 1 and 100.`,
+      };
+    }
+
+    normalized.push({ title, percentage });
+    sum += percentage;
+  }
+
+  if (sum !== 100) {
+    return {
+      ok: false,
+      error: `Milestone percentages must sum to 100% (currently ${sum}%).`,
+    };
+  }
+
+  return { ok: true, normalized };
+}
+
+export function isMilestoneEscrow(
+  tx: Pick<EscrowTransaction, 'escrowMode' | 'milestones'>
+): boolean {
+  return Boolean(Array.isArray(tx.milestones) && tx.milestones.length > 0);
+}
+
+export function getActiveMilestone(
+  tx: Pick<EscrowTransaction, 'escrowMode' | 'milestones'>
+): EscrowMilestone | null {
+  if (!isMilestoneEscrow(tx) || !tx.milestones) return null;
+  return (
+    tx.milestones.find((m) => m.status === 'SHIPPED') ??
+    tx.milestones.find((m) => m.status === 'DISPUTED') ??
+    tx.milestones.find((m) => m.status === 'FUNDED') ??
+    tx.milestones.find((m) => m.status === 'PENDING') ??
+    null
+  );
+}
+
+export function getRemainingVaultMinor(tx: EscrowTransaction): number {
+  if (tx.status === 'CREATED' || tx.status === 'RELEASED' || tx.status === 'REFUNDED') {
+    return 0;
+  }
+  const entries = getTransactionLedgerEntries(tx);
+  const tb = computeTrialBalance(entries, tx.currency);
+  return tb.accounts.ESCROW_VAULT.normalBalanceMinor;
+}
+
+export function getMilestoneProgress(
+  tx: EscrowTransaction
+): MilestoneProgressSummary {
+  if (!isMilestoneEscrow(tx) || !tx.milestones) {
+    const { grossMinor, feeMinor, netMinor } = resolveTransactionAmountsMinor(tx);
+    const isReleased = tx.status === 'RELEASED';
+    const isClosed = isReleased || tx.status === 'REFUNDED';
+    return {
+      isMilestone: false,
+      totalCount: 1,
+      releasedCount: isReleased ? 1 : 0,
+      shippedCount: tx.status === 'SHIPPED' ? 1 : 0,
+      refundedCount: tx.status === 'REFUNDED' ? 1 : 0,
+      disputedCount: tx.status === 'DISPUTED' ? 1 : 0,
+      remainingCount: isClosed ? 0 : 1,
+      releasedGrossMinor: isReleased ? grossMinor : 0,
+      remainingGrossMinor: isClosed ? 0 : grossMinor,
+      releasedNetMinor: isReleased ? netMinor : 0,
+      remainingNetMinor: isClosed ? 0 : netMinor,
+      releasedFeeMinor: isReleased ? feeMinor : 0,
+      remainingFeeMinor: isClosed ? 0 : feeMinor,
+      completionPercentage: isReleased ? 100 : 0,
+    };
+  }
+
+  let releasedCount = 0;
+  let shippedCount = 0;
+  let refundedCount = 0;
+  let disputedCount = 0;
+  let remainingCount = 0;
+  let releasedGrossMinor = 0;
+  let remainingGrossMinor = 0;
+  let releasedNetMinor = 0;
+  let remainingNetMinor = 0;
+  let releasedFeeMinor = 0;
+  let remainingFeeMinor = 0;
+  let completionPercentage = 0;
+
+  for (const m of tx.milestones) {
+    if (m.status === 'RELEASED') {
+      releasedCount += 1;
+      releasedGrossMinor += m.amountMinor;
+      releasedNetMinor += m.netMinor;
+      releasedFeeMinor += m.feeMinor;
+      completionPercentage += m.percentage;
+    } else if (m.status === 'REFUNDED') {
+      refundedCount += 1;
+    } else {
+      remainingCount += 1;
+      remainingGrossMinor += m.amountMinor;
+      remainingNetMinor += m.netMinor;
+      remainingFeeMinor += m.feeMinor;
+      if (m.status === 'SHIPPED') shippedCount += 1;
+      if (m.status === 'DISPUTED') disputedCount += 1;
+    }
+  }
+
+  return {
+    isMilestone: true,
+    totalCount: tx.milestones.length,
+    releasedCount,
+    shippedCount,
+    refundedCount,
+    disputedCount,
+    remainingCount,
+    releasedGrossMinor,
+    remainingGrossMinor,
+    releasedNetMinor,
+    remainingNetMinor,
+    releasedFeeMinor,
+    remainingFeeMinor,
+    completionPercentage,
+  };
 }
 
 type SeedEventInput = {
@@ -147,7 +351,56 @@ export function createEscrowTransaction(
   const refNum = String((sha256Uint32(`ref:${seed}`) % 9000) + 1000);
   const reference = `ESC-2026-${refNum}`;
   const id = `esc_${sha256Hex(`id:${seed}`).slice(0, 12)}`;
-  const deliveryPin = buildDeterministicPin(seed);
+
+  const wantsMilestone =
+    input.escrowMode === 'MILESTONE' ||
+    (Array.isArray(input.milestones) && input.milestones.length > 0);
+
+  let milestones: EscrowMilestone[] | undefined;
+  if (wantsMilestone) {
+    const validation = validateMilestoneInputs(input.milestones ?? []);
+    if (!validation.ok) {
+      throw new LedgerInvariantError(validation.error);
+    }
+    const allocations = allocateMilestoneAmountsMinor(
+      grossMinor,
+      validation.normalized.map((m) => m.percentage),
+      DEFAULT_FEE_BPS
+    );
+    const usedPins = new Set<string>();
+    milestones = validation.normalized.map((m, idx) => {
+      const alloc = allocations[idx];
+      return {
+        id: `ms_${id}_${idx + 1}`,
+        index: idx + 1,
+        title: m.title,
+        percentage: m.percentage,
+        amountMinor: alloc.grossMinor,
+        feeMinor: alloc.feeMinor,
+        netMinor: alloc.netMinor,
+        amount: fromMinorUnits(alloc.grossMinor, input.currency),
+        feeAmount: fromMinorUnits(alloc.feeMinor, input.currency),
+        netSellerAmount: fromMinorUnits(alloc.netMinor, input.currency),
+        status: 'PENDING',
+        deliveryPin: buildUniqueMilestonePin(
+          `${seed}:milestone:${idx + 1}`,
+          usedPins
+        ),
+        pinAttempts: 0,
+        pinLocked: false,
+      };
+    });
+  }
+
+  const deliveryPin = milestones
+    ? milestones[0].deliveryPin
+    : buildDeterministicPin(seed);
+
+  const stageSummary = milestones
+    ? ` Staged across ${milestones.length} milestones (${milestones
+        .map((m) => `${m.percentage}%`)
+        .join('/')}).`
+    : '';
 
   const initialEvent = createChainedAuditEvent({
     transactionId: id,
@@ -159,7 +412,7 @@ export function createEscrowTransaction(
     detail: `Escrow contract ${reference} initialized for ${formatMinorMoney(
       grossMinor,
       input.currency
-    )} (2.5% fee: ${formatMinorMoney(feeMinor, input.currency)}).`,
+    )} (2.5% fee: ${formatMinorMoney(feeMinor, input.currency)}).${stageSummary}`,
     prevHash: GENESIS_PREV_HASH,
   });
 
@@ -176,6 +429,8 @@ export function createEscrowTransaction(
     currency: input.currency,
     paymentRail: input.paymentRail,
     status: 'CREATED',
+    escrowMode: milestones ? 'MILESTONE' : 'SINGLE',
+    ...(milestones ? { milestones } : {}),
     deliveryPin,
     pinAttempts: 0,
     pinLocked: false,
@@ -187,10 +442,10 @@ export function createEscrowTransaction(
 
 const VALID_TRANSITIONS: Record<EscrowAction, EscrowStatus[]> = {
   FUND: ['CREATED'],
-  SHIP: ['FUNDED'],
+  SHIP: ['FUNDED', 'PARTIALLY_RELEASED'],
   RELEASE: ['SHIPPED'],
-  DISPUTE: ['FUNDED', 'SHIPPED'],
-  REFUND: ['DISPUTED', 'FUNDED'],
+  DISPUTE: ['FUNDED', 'SHIPPED', 'PARTIALLY_RELEASED'],
+  REFUND: ['DISPUTED', 'FUNDED', 'PARTIALLY_RELEASED'],
   RESOLVE_SELLER: ['DISPUTED'],
 };
 
@@ -231,6 +486,518 @@ function appendChainedAuditEvent(
   });
 }
 
+function resolveTargetMilestoneForAction(
+  tx: EscrowTransaction,
+  milestones: EscrowMilestone[],
+  action: EscrowAction,
+  milestoneId?: string
+):
+  | { ok: true; milestone: EscrowMilestone; index: number }
+  | { ok: false; code: TransitionCode; error: string } {
+  if (milestoneId) {
+    const idx = milestones.findIndex((m) => m.id === milestoneId);
+    if (idx === -1) {
+      return {
+        ok: false,
+        code: 'MILESTONE_NOT_FOUND',
+        error: `Milestone "${milestoneId}" does not exist on contract ${tx.reference}.`,
+      };
+    }
+    return { ok: true, milestone: milestones[idx], index: idx };
+  }
+
+  let idx = -1;
+  if (action === 'SHIP') {
+    idx = milestones.findIndex((m) => m.status === 'FUNDED');
+  } else if (action === 'RELEASE') {
+    idx = milestones.findIndex((m) => m.status === 'SHIPPED');
+  } else if (action === 'DISPUTE') {
+    idx = milestones.findIndex((m) => m.status === 'SHIPPED');
+    if (idx === -1) idx = milestones.findIndex((m) => m.status === 'FUNDED');
+  } else if (action === 'RESOLVE_SELLER') {
+    idx = milestones.findIndex((m) => m.status === 'DISPUTED');
+  }
+
+  if (idx === -1) {
+    return {
+      ok: false,
+      code: 'INVALID_TRANSITION',
+      error: `No eligible milestone available for action ${action} while status is ${tx.status}.`,
+    };
+  }
+  return { ok: true, milestone: milestones[idx], index: idx };
+}
+
+function transitionMilestoneEscrow(
+  tx: EscrowTransaction,
+  action: EscrowAction,
+  payload?: TransitionPayload
+): TransitionResult {
+  const milestones = tx.milestones ?? [];
+  const nextStatus = TARGET_STATUS[action];
+
+  if (action === 'FUND') {
+    const nowIso = new Date().toISOString();
+    const { grossMinor } = resolveTransactionAmountsMinor(tx);
+    const priorLedgerEntries = getTransactionLedgerEntries(tx);
+    const fundingEntry = postFundingEntry(
+      {
+        id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
+        transactionId: tx.id,
+        reference: tx.reference,
+        currency: tx.currency,
+        timestamp: nowIso,
+      },
+      grossMinor,
+      tx.paymentRail
+    );
+
+    const nextLedgerEntries = [...priorLedgerEntries, fundingEntry];
+    const tb = computeTrialBalance(nextLedgerEntries, tx.currency);
+    if (!tb.isBalanced || tb.deltaMinor !== 0) {
+      throw new LedgerInvariantError(
+        `Trial balance invariant violated on ${tx.reference}: Δ=${tb.deltaMinor}.`
+      );
+    }
+
+    const updatedMilestones: EscrowMilestone[] = milestones.map((m) => ({
+      ...m,
+      status: 'FUNDED',
+    }));
+    const actor = payload?.actorName?.trim() || tx.buyerName;
+    const nextEvent = appendChainedAuditEvent(tx, {
+      timestamp: nowIso,
+      actor,
+      action: 'ESCROW_FUNDED',
+      detail: `Buyer locked ${formatMinorMoney(
+        grossMinor,
+        tx.currency
+      )} across ${updatedMilestones.length} staged milestones via ${tx.paymentRail}.`,
+    });
+
+    return {
+      ok: true,
+      transaction: {
+        ...tx,
+        status: 'FUNDED',
+        deliveryPin: updatedMilestones[0]?.deliveryPin ?? tx.deliveryPin,
+        milestones: updatedMilestones,
+        events: [...tx.events, nextEvent],
+        ledgerEntries: nextLedgerEntries,
+      },
+    };
+  }
+
+  if (action === 'DISPUTE') {
+    const reason = (payload?.reason ?? '').trim();
+    if (reason.length < 4) {
+      return {
+        ok: false,
+        code: 'DISPUTE_REASON_REQUIRED',
+        error: 'A concise dispute reason is required to freeze settlement.',
+        transaction: tx,
+      };
+    }
+
+    const targetRes = resolveTargetMilestoneForAction(
+      tx,
+      milestones,
+      'DISPUTE',
+      payload?.milestoneId
+    );
+    if (!targetRes.ok) {
+      return { ok: false, code: targetRes.code, error: targetRes.error, transaction: tx };
+    }
+    const { milestone: target, index: targetIdx } = targetRes;
+    if (target.status !== 'FUNDED' && target.status !== 'SHIPPED') {
+      return {
+        ok: false,
+        code: 'INVALID_TRANSITION',
+        error: `Cannot dispute Milestone ${target.index} while status is ${target.status}.`,
+        transaction: tx,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedMilestones = milestones.map((m, idx) =>
+      idx === targetIdx
+        ? { ...m, status: 'DISPUTED' as const, disputeReason: reason }
+        : m
+    );
+    const actor = payload?.actorName?.trim() || tx.buyerName;
+    const nextEvent = appendChainedAuditEvent(tx, {
+      timestamp: nowIso,
+      actor,
+      action: 'DISPUTE_OPENED',
+      detail: `[Milestone ${target.index}/${milestones.length} · ${target.percentage}%] Settlement frozen and escalated to EscrowLink Arbiter. Reason: "${reason}"`,
+    });
+
+    return {
+      ok: true,
+      milestoneId: target.id,
+      transaction: {
+        ...tx,
+        status: 'DISPUTED',
+        disputeReason: reason,
+        milestones: updatedMilestones,
+        events: [...tx.events, nextEvent],
+      },
+    };
+  }
+
+  if (action === 'REFUND') {
+    const nowIso = new Date().toISOString();
+    const priorLedgerEntries = getTransactionLedgerEntries(tx);
+    const priorTb = computeTrialBalance(priorLedgerEntries, tx.currency);
+    const refundMinor = priorTb.accounts.ESCROW_VAULT.normalBalanceMinor;
+    if (refundMinor <= 0) {
+      return {
+        ok: false,
+        code: 'INVALID_TRANSITION',
+        error: `No remaining vault balance to refund on ${tx.reference}.`,
+        transaction: tx,
+      };
+    }
+
+    const reason =
+      payload?.reason?.trim() || 'Remaining milestone escrow refunded to buyer';
+    const refundEntry = postRefundEntry(
+      {
+        id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
+        transactionId: tx.id,
+        reference: tx.reference,
+        currency: tx.currency,
+        timestamp: nowIso,
+      },
+      refundMinor,
+      reason
+    );
+
+    const nextLedgerEntries = [...priorLedgerEntries, refundEntry];
+    const tb = computeTrialBalance(nextLedgerEntries, tx.currency);
+    if (!tb.isBalanced || tb.deltaMinor !== 0 || tb.accounts.ESCROW_VAULT.normalBalanceMinor !== 0) {
+      throw new LedgerInvariantError(
+        `Trial balance / vault zeroing invariant violated on refund for ${tx.reference}.`
+      );
+    }
+
+    const updatedMilestones = milestones.map((m) =>
+      m.status === 'RELEASED'
+        ? m
+        : { ...m, status: 'REFUNDED' as const, refundedAt: nowIso }
+    );
+    const actor = payload?.actorName?.trim() || 'EscrowLink Arbiter';
+    const nextEvent = appendChainedAuditEvent(tx, {
+      timestamp: nowIso,
+      actor,
+      action: 'BUYER_REFUNDED',
+      detail: `Arbiter refunded remaining vault balance of ${formatMinorMoney(
+        refundMinor,
+        tx.currency
+      )} to ${tx.buyerName}.`,
+    });
+
+    return {
+      ok: true,
+      transaction: {
+        ...tx,
+        status: 'REFUNDED',
+        milestones: updatedMilestones,
+        events: [...tx.events, nextEvent],
+        ledgerEntries: nextLedgerEntries,
+      },
+    };
+  }
+
+  // SHIP, RELEASE, or RESOLVE_SELLER target a specific milestone
+  const targetRes = resolveTargetMilestoneForAction(
+    tx,
+    milestones,
+    action,
+    payload?.milestoneId
+  );
+  if (!targetRes.ok) {
+    return {
+      ok: false,
+      code: targetRes.code,
+      error: targetRes.error,
+      transaction: tx,
+    };
+  }
+
+  const { milestone: target, index: targetIdx } = targetRes;
+
+  if (action === 'SHIP') {
+    if (target.status === 'SHIPPED') {
+      return {
+        ok: false,
+        code: 'ALREADY_IN_STATE',
+        error: `Milestone ${target.index} is already marked delivered.`,
+        milestoneId: target.id,
+        transaction: tx,
+      };
+    }
+    if (target.status !== 'FUNDED') {
+      return {
+        ok: false,
+        code: 'INVALID_TRANSITION',
+        error: `Cannot ship Milestone ${target.index} while its status is ${target.status}.`,
+        milestoneId: target.id,
+        transaction: tx,
+      };
+    }
+    const firstFundedIdx = milestones.findIndex((m) => m.status === 'FUNDED');
+    if (firstFundedIdx !== -1 && targetIdx > firstFundedIdx) {
+      return {
+        ok: false,
+        code: 'INVALID_TRANSITION',
+        error: `Sequential milestone guard: Milestone ${milestones[firstFundedIdx].index} must be settled before Milestone ${target.index}.`,
+        milestoneId: target.id,
+        transaction: tx,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedMilestones = milestones.map((m, idx) =>
+      idx === targetIdx ? { ...m, status: 'SHIPPED' as const, shippedAt: nowIso } : m
+    );
+    const actor = payload?.actorName?.trim() || tx.sellerName;
+    const nextEvent = appendChainedAuditEvent(tx, {
+      timestamp: nowIso,
+      actor,
+      action: 'DELIVERY_DISPATCHED',
+      detail: `[Milestone ${target.index}/${milestones.length}: ${target.title} · ${target.percentage}%] Seller confirmed delivery (${formatMinorMoney(
+        target.amountMinor,
+        tx.currency
+      )}). Awaiting buyer 6-digit Milestone PIN verification.`,
+    });
+
+    return {
+      ok: true,
+      milestoneId: target.id,
+      transaction: {
+        ...tx,
+        status: 'SHIPPED',
+        deliveryPin: target.deliveryPin,
+        pinAttempts: target.pinAttempts,
+        pinLocked: target.pinLocked,
+        pinLockedAt: target.pinLockedAt,
+        milestones: updatedMilestones,
+        events: [...tx.events, nextEvent],
+      },
+    };
+  }
+
+  if (action === 'RELEASE') {
+    if (target.status !== 'SHIPPED') {
+      return {
+        ok: false,
+        code: 'INVALID_TRANSITION',
+        error: `Milestone ${target.index} must be SHIPPED before release (currently ${target.status}).`,
+        milestoneId: target.id,
+        transaction: tx,
+      };
+    }
+
+    const currentAttempts = Math.max(0, target.pinAttempts ?? 0);
+    const alreadyLocked =
+      Boolean(target.pinLocked) || currentAttempts >= MAX_PIN_ATTEMPTS;
+
+    if (alreadyLocked) {
+      const normalizedMilestones = milestones.map((m, idx) =>
+        idx === targetIdx
+          ? {
+              ...m,
+              pinAttempts: Math.max(currentAttempts, MAX_PIN_ATTEMPTS),
+              pinLocked: true,
+            }
+          : m
+      );
+      return {
+        ok: false,
+        code: 'PIN_LOCKED',
+        remainingAttempts: 0,
+        milestoneId: target.id,
+        error: `PIN_LOCKED: Milestone ${target.index} Delivery PIN locked after 5 failed attempts. Escalate to Dispute for Arbiter resolution.`,
+        transaction: {
+          ...tx,
+          pinAttempts: Math.max(currentAttempts, MAX_PIN_ATTEMPTS),
+          pinLocked: true,
+          milestones: normalizedMilestones,
+        },
+      };
+    }
+
+    const providedPin = (payload?.pin ?? '').trim();
+    if (!providedPin) {
+      return {
+        ok: false,
+        code: 'PIN_REQUIRED',
+        remainingAttempts: Math.max(0, MAX_PIN_ATTEMPTS - currentAttempts),
+        milestoneId: target.id,
+        error: `Milestone ${target.index} Delivery PIN is required to release partial funds.`,
+        transaction: tx,
+      };
+    }
+
+    if (!constantTimePinEqual(providedPin, target.deliveryPin)) {
+      const nextAttempts = currentAttempts + 1;
+      const isNowLocked = nextAttempts >= MAX_PIN_ATTEMPTS;
+      const remainingAttempts = Math.max(0, MAX_PIN_ATTEMPTS - nextAttempts);
+      const nowIso = new Date().toISOString();
+      const actor = payload?.actorName?.trim() || tx.buyerName;
+
+      const securityEvent = appendChainedAuditEvent(tx, {
+        timestamp: nowIso,
+        actor,
+        action: isNowLocked ? 'PIN_LOCKED' : 'PIN_ATTEMPT_FAILED',
+        detail: isNowLocked
+          ? `[Milestone ${target.index}/${milestones.length}] Anti-bruteforce guard triggered: Delivery PIN locked after ${nextAttempts}/${MAX_PIN_ATTEMPTS} failed attempts (PIN_LOCKED).`
+          : `[Milestone ${target.index}/${milestones.length}] Invalid Delivery PIN attempt (${nextAttempts}/${MAX_PIN_ATTEMPTS}). ${remainingAttempts} attempt(s) remaining before lockout.`,
+      });
+
+      const updatedMilestones = milestones.map((m, idx) =>
+        idx === targetIdx
+          ? {
+              ...m,
+              pinAttempts: nextAttempts,
+              pinLocked: isNowLocked,
+              pinLockedAt: isNowLocked ? nowIso : m.pinLockedAt,
+            }
+          : m
+      );
+
+      return {
+        ok: false,
+        code: isNowLocked ? 'PIN_LOCKED' : 'PIN_INVALID',
+        remainingAttempts,
+        milestoneId: target.id,
+        error: isNowLocked
+          ? `PIN_LOCKED: Maximum 5 attempts exceeded for Milestone ${target.index}. Open a dispute for Arbiter resolution.`
+          : `Invalid 6-digit PIN for Milestone ${target.index} (${remainingAttempts} of ${MAX_PIN_ATTEMPTS} attempts remaining).`,
+        transaction: {
+          ...tx,
+          pinAttempts: nextAttempts,
+          pinLocked: isNowLocked,
+          pinLockedAt: isNowLocked ? nowIso : tx.pinLockedAt,
+          milestones: updatedMilestones,
+          events: [...tx.events, securityEvent],
+        },
+      };
+    }
+  }
+
+  // Valid RELEASE or RESOLVE_SELLER on `target` milestone
+  if (action === 'RESOLVE_SELLER' && target.status !== 'DISPUTED') {
+    return {
+      ok: false,
+      code: 'INVALID_TRANSITION',
+      error: `Milestone ${target.index} is not in DISPUTED state.`,
+      milestoneId: target.id,
+      transaction: tx,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const priorLedgerEntries = getTransactionLedgerEntries(tx);
+  const entryContext = {
+    id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
+    transactionId: tx.id,
+    reference: tx.reference,
+    currency: tx.currency,
+    timestamp: nowIso,
+  };
+  const milestoneLabel = `Milestone ${target.index}/${milestones.length} (${target.percentage}%)`;
+  const releaseEntry = postReleaseEntry(
+    entryContext,
+    target.amountMinor,
+    target.netMinor,
+    target.feeMinor,
+    milestoneLabel
+  );
+  const check = verifyJournalEntry(releaseEntry);
+  if (!check.ok) {
+    throw new LedgerInvariantError(
+      check.error ?? `Unbalanced milestone journal entry for ${tx.reference}.`
+    );
+  }
+
+  const nextLedgerEntries = [...priorLedgerEntries, releaseEntry];
+  const tb = computeTrialBalance(nextLedgerEntries, tx.currency);
+  if (!tb.isBalanced || tb.deltaMinor !== 0) {
+    throw new LedgerInvariantError(
+      `Trial balance invariant violated on ${tx.reference}: Δ=${tb.deltaMinor}.`
+    );
+  }
+
+  const updatedMilestones = milestones.map((m, idx) =>
+    idx === targetIdx
+      ? {
+          ...m,
+          status: 'RELEASED' as const,
+          releasedAt: nowIso,
+          pinAttempts: 0,
+          pinLocked: false,
+          pinLockedAt: undefined,
+          disputeReason: undefined,
+        }
+      : m
+  );
+
+  const nextFunded = updatedMilestones.find((m) => m.status === 'FUNDED');
+  const allReleased = updatedMilestones.every((m) => m.status === 'RELEASED');
+  const resolvedContractStatus: EscrowStatus = allReleased
+    ? nextStatus
+    : 'PARTIALLY_RELEASED';
+
+  const actor =
+    payload?.actorName?.trim() ||
+    (action === 'RESOLVE_SELLER' ? 'EscrowLink Arbiter' : tx.buyerName);
+  const auditAction =
+    action === 'RESOLVE_SELLER' ? 'ARBITER_RELEASED_SELLER' : 'FUNDS_RELEASED';
+  const detail =
+    action === 'RESOLVE_SELLER'
+      ? `[${milestoneLabel}: ${target.title}] Arbiter released ${formatMinorMoney(
+          target.netMinor,
+          tx.currency
+        )} to ${tx.sellerName} (fee: ${formatMinorMoney(
+          target.feeMinor,
+          tx.currency
+        )}).`
+      : `[${milestoneLabel}: ${target.title}] Milestone PIN verified. Partial payout of ${formatMinorMoney(
+          target.netMinor,
+          tx.currency
+        )} settled to ${tx.sellerName} (fee: ${formatMinorMoney(
+          target.feeMinor,
+          tx.currency
+        )}).`;
+
+  const nextEvent = appendChainedAuditEvent(tx, {
+    timestamp: nowIso,
+    actor,
+    action: auditAction,
+    detail,
+  });
+
+  return {
+    ok: true,
+    milestoneId: target.id,
+    transaction: {
+      ...tx,
+      status: resolvedContractStatus,
+      disputeReason:
+        action === 'RESOLVE_SELLER' ? undefined : tx.disputeReason,
+      deliveryPin: nextFunded?.deliveryPin ?? target.deliveryPin,
+      pinAttempts: 0,
+      pinLocked: false,
+      pinLockedAt: undefined,
+      milestones: updatedMilestones,
+      events: [...tx.events, nextEvent],
+      ledgerEntries: nextLedgerEntries,
+    },
+  };
+}
+
 export function transitionEscrow(
   tx: EscrowTransaction,
   action: EscrowAction,
@@ -239,7 +1006,7 @@ export function transitionEscrow(
   const allowedFrom = VALID_TRANSITIONS[action];
   const nextStatus = TARGET_STATUS[action];
 
-  if (tx.status === nextStatus && action !== 'RESOLVE_SELLER') {
+  if (tx.status === nextStatus && action !== 'RESOLVE_SELLER' && !isMilestoneEscrow(tx)) {
     return {
       ok: false,
       code: 'ALREADY_IN_STATE',
@@ -249,12 +1016,24 @@ export function transitionEscrow(
   }
 
   if (!allowedFrom.includes(tx.status)) {
+    if (tx.status === nextStatus && action !== 'RESOLVE_SELLER') {
+      return {
+        ok: false,
+        code: 'ALREADY_IN_STATE',
+        error: `Idempotent guard: transaction ${tx.reference} is already in status ${tx.status}.`,
+        transaction: tx,
+      };
+    }
     return {
       ok: false,
       code: 'INVALID_TRANSITION',
       error: `Invalid state transition: cannot execute ${action} while status is ${tx.status}.`,
       transaction: tx,
     };
+  }
+
+  if (isMilestoneEscrow(tx)) {
+    return transitionMilestoneEscrow(tx, action, payload);
   }
 
   if (action === 'RELEASE') {
@@ -489,15 +1268,22 @@ export function computeSellerWallet(
     const vaultHeldGrossMinor =
       txTrialBalance.accounts.ESCROW_VAULT.normalBalanceMinor;
     if (vaultHeldGrossMinor > 0) {
-      const { grossMinor, netMinor } = resolveTransactionAmountsMinor(tx);
-      if (vaultHeldGrossMinor === grossMinor) {
-        pendingEscrowMinor += netMinor;
+      if (isMilestoneEscrow(tx) && tx.milestones) {
+        const unreleasedNet = tx.milestones
+          .filter((m) => m.status !== 'RELEASED' && m.status !== 'REFUNDED')
+          .reduce((acc, m) => acc + m.netMinor, 0);
+        pendingEscrowMinor += unreleasedNet;
       } else {
-        const stagedSplit = computeFeeSplitMinor(
-          vaultHeldGrossMinor,
-          DEFAULT_FEE_BPS
-        );
-        pendingEscrowMinor += stagedSplit.netMinor;
+        const { grossMinor, netMinor } = resolveTransactionAmountsMinor(tx);
+        if (vaultHeldGrossMinor === grossMinor) {
+          pendingEscrowMinor += netMinor;
+        } else {
+          const stagedSplit = computeFeeSplitMinor(
+            vaultHeldGrossMinor,
+            DEFAULT_FEE_BPS
+          );
+          pendingEscrowMinor += stagedSplit.netMinor;
+        }
       }
     }
   }
