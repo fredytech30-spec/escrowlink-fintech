@@ -8,6 +8,10 @@ import {
   type TransitionPayload,
 } from '@/lib/escrow-engine';
 import {
+  evaluateExpiredEscrows,
+  simulateSlaTimeAdvance,
+} from '@/lib/expiry-engine';
+import {
   IDEMPOTENCY_HEADER,
   escrowIdempotencyStore,
   escrowPinAttemptGuard,
@@ -149,6 +153,18 @@ function parseCreateInput(
     milestones = msCheck.normalized;
   }
 
+  let slaHours: number | undefined;
+  if (source.slaHours !== undefined) {
+    const parsedSla = Number(source.slaHours);
+    if (!Number.isFinite(parsedSla) || parsedSla <= 0 || parsedSla > 720) {
+      return {
+        ok: false,
+        error: 'slaHours must be a positive number up to 720.',
+      };
+    }
+    slaHours = parsedSla;
+  }
+
   return {
     ok: true,
     data: {
@@ -160,6 +176,7 @@ function parseCreateInput(
       currency: source.currency,
       paymentRail: source.paymentRail,
       escrowMode,
+      ...(slaHours !== undefined ? { slaHours } : {}),
       ...(milestones ? { milestones } : {}),
     },
   };
@@ -186,11 +203,16 @@ export async function POST(request: Request) {
     }
 
     const operation = rawBody.operation;
-    if (operation !== 'create' && operation !== 'transition') {
+    if (
+      operation !== 'create' &&
+      operation !== 'transition' &&
+      operation !== 'evaluate_expiry'
+    ) {
       return NextResponse.json(
         {
           ok: false,
-          error: 'Unsupported operation. Expected "create" or "transition".',
+          error:
+            'Unsupported operation. Expected "create", "transition", or "evaluate_expiry".',
         },
         { status: 400 }
       );
@@ -216,6 +238,59 @@ export async function POST(request: Request) {
           return {
             status: 201,
             body: { ok: true, transaction },
+          };
+        }
+
+        if (operation === 'evaluate_expiry') {
+          const rawList = Array.isArray(rawBody.transactions)
+            ? rawBody.transactions
+            : isEscrowTransaction(rawBody.transaction)
+              ? [rawBody.transaction]
+              : null;
+
+          if (!rawList || !rawList.every(isEscrowTransaction)) {
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error:
+                  'evaluate_expiry requires a valid transaction or transactions array.',
+              },
+            };
+          }
+
+          const targetTransactionId =
+            typeof rawBody.targetTransactionId === 'string'
+              ? rawBody.targetTransactionId
+              : undefined;
+
+          if (rawBody.hoursAdvance !== undefined) {
+            const hours = Number(rawBody.hoursAdvance);
+            if (!Number.isFinite(hours) || hours <= 0 || hours > 720) {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  error: 'hoursAdvance must be a positive number up to 720.',
+                },
+              };
+            }
+            const simResult = simulateSlaTimeAdvance(rawList, {
+              hours,
+              targetTransactionId,
+            });
+            return {
+              status: 200,
+              body: { ok: true, ...simResult },
+            };
+          }
+
+          const evalResult = evaluateExpiredEscrows(rawList, undefined, {
+            targetTransactionId,
+          });
+          return {
+            status: 200,
+            body: { ok: true, ...evalResult },
           };
         }
 

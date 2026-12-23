@@ -162,6 +162,14 @@ export type EscrowTransaction = {
   pinLocked?: boolean;
   pinLockedAt?: string;
   createdAt: string;
+  /** SLA dispatch deadline window in hours after funding (defaults to 72h). */
+  slaHours?: number;
+  /** ISO-8601 timestamp recorded when funds were locked in ESCROW_VAULT. */
+  fundedAt?: string;
+  /** ISO-8601 SLA expiration deadline after which unshipped funds auto-refund. */
+  expiresAt?: string;
+  /** ISO-8601 timestamp recorded when SLA auto-refund fired. */
+  expiredAutoRefundedAt?: string;
   disputeReason?: string;
   events: AuditEvent[];
   ledgerEntries?: JournalEntry[];

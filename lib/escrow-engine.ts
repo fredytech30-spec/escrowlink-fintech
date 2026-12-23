@@ -38,6 +38,39 @@ import type {
 export const ESCROW_FEE_RATE = DEFAULT_FEE_BPS / 10_000;
 export const MIN_MILESTONES = 2;
 export const MAX_MILESTONES = 10;
+export const DEFAULT_SLA_HOURS = 72;
+export const MAX_SLA_HOURS = 720;
+
+export function normalizeSlaHours(rawSlaHours?: number): number {
+  if (
+    typeof rawSlaHours === 'number' &&
+    Number.isFinite(rawSlaHours) &&
+    rawSlaHours > 0
+  ) {
+    return Math.min(MAX_SLA_HOURS, Math.round(rawSlaHours * 100) / 100);
+  }
+  return DEFAULT_SLA_HOURS;
+}
+
+export function computeSlaExpiresAt(
+  startedAtIso: string,
+  slaHours: number = DEFAULT_SLA_HOURS
+): string {
+  const startMs = Date.parse(startedAtIso);
+  const safeStartMs = Number.isFinite(startMs) ? startMs : Date.now();
+  const safeHours = normalizeSlaHours(slaHours);
+  return new Date(safeStartMs + safeHours * 60 * 60 * 1000).toISOString();
+}
+
+function resolveTransitionTimestamp(rawTimestamp?: string): string {
+  if (typeof rawTimestamp === 'string' && rawTimestamp.trim()) {
+    const ms = Date.parse(rawTimestamp);
+    if (Number.isFinite(ms)) {
+      return new Date(ms).toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
 
 export const DEFAULT_MILESTONE_PRESET: readonly EscrowMilestoneInput[] = [
   { title: 'Acompte & Démarrage', percentage: 30 },
@@ -63,6 +96,7 @@ export type CreateEscrowInput = {
   paymentRail: PaymentRail;
   escrowMode?: EscrowMode;
   milestones?: EscrowMilestoneInput[];
+  slaHours?: number;
 };
 
 export type TransitionPayload = {
@@ -70,6 +104,8 @@ export type TransitionPayload = {
   reason?: string;
   actorName?: string;
   milestoneId?: string;
+  timestamp?: string;
+  auditAction?: 'BUYER_REFUNDED' | 'SLA_EXPIRED_AUTO_REFUND';
 };
 
 export type TransitionCode =
@@ -435,6 +471,7 @@ export function createEscrowTransaction(
     pinAttempts: 0,
     pinLocked: false,
     createdAt: nowIso,
+    slaHours: normalizeSlaHours(input.slaHours),
     events: [initialEvent],
     ledgerEntries: [],
   };
@@ -537,7 +574,9 @@ function transitionMilestoneEscrow(
   const nextStatus = TARGET_STATUS[action];
 
   if (action === 'FUND') {
-    const nowIso = new Date().toISOString();
+    const nowIso = resolveTransitionTimestamp(payload?.timestamp);
+    const slaHours = normalizeSlaHours(tx.slaHours);
+    const expiresAt = computeSlaExpiresAt(nowIso, slaHours);
     const { grossMinor } = resolveTransactionAmountsMinor(tx);
     const priorLedgerEntries = getTransactionLedgerEntries(tx);
     const fundingEntry = postFundingEntry(
@@ -580,6 +619,9 @@ function transitionMilestoneEscrow(
       transaction: {
         ...tx,
         status: 'FUNDED',
+        slaHours,
+        fundedAt: nowIso,
+        expiresAt,
         deliveryPin: updatedMilestones[0]?.deliveryPin ?? tx.deliveryPin,
         milestones: updatedMilestones,
         events: [...tx.events, nextEvent],
@@ -618,7 +660,7 @@ function transitionMilestoneEscrow(
       };
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = resolveTransitionTimestamp(payload?.timestamp);
     const updatedMilestones = milestones.map((m, idx) =>
       idx === targetIdx
         ? { ...m, status: 'DISPUTED' as const, disputeReason: reason }
@@ -646,7 +688,7 @@ function transitionMilestoneEscrow(
   }
 
   if (action === 'REFUND') {
-    const nowIso = new Date().toISOString();
+    const nowIso = resolveTransitionTimestamp(payload?.timestamp);
     const priorLedgerEntries = getTransactionLedgerEntries(tx);
     const priorTb = computeTrialBalance(priorLedgerEntries, tx.currency);
     const refundMinor = priorTb.accounts.ESCROW_VAULT.normalBalanceMinor;
@@ -659,8 +701,12 @@ function transitionMilestoneEscrow(
       };
     }
 
+    const isSlaAutoRefund = payload?.auditAction === 'SLA_EXPIRED_AUTO_REFUND';
     const reason =
-      payload?.reason?.trim() || 'Remaining milestone escrow refunded to buyer';
+      payload?.reason?.trim() ||
+      (isSlaAutoRefund
+        ? `SLA dispatch window (${normalizeSlaHours(tx.slaHours)}h) expired without shipment`
+        : 'Remaining milestone escrow refunded to buyer');
     const refundEntry = postRefundEntry(
       {
         id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
@@ -686,15 +732,25 @@ function transitionMilestoneEscrow(
         ? m
         : { ...m, status: 'REFUNDED' as const, refundedAt: nowIso }
     );
-    const actor = payload?.actorName?.trim() || 'EscrowLink Arbiter';
+    const actor =
+      payload?.actorName?.trim() ||
+      (isSlaAutoRefund ? 'EscrowLink SLA Watchdog' : 'EscrowLink Arbiter');
+    const auditAction = isSlaAutoRefund
+      ? 'SLA_EXPIRED_AUTO_REFUND'
+      : 'BUYER_REFUNDED';
     const nextEvent = appendChainedAuditEvent(tx, {
       timestamp: nowIso,
       actor,
-      action: 'BUYER_REFUNDED',
-      detail: `Arbiter refunded remaining vault balance of ${formatMinorMoney(
-        refundMinor,
-        tx.currency
-      )} to ${tx.buyerName}.`,
+      action: auditAction,
+      detail: isSlaAutoRefund
+        ? `SLA ${normalizeSlaHours(tx.slaHours)}h expired without shipment. Atomic auto-refund of ${formatMinorMoney(
+            refundMinor,
+            tx.currency
+          )} returned to ${tx.buyerName}.`
+        : `Arbiter refunded remaining vault balance of ${formatMinorMoney(
+            refundMinor,
+            tx.currency
+          )} to ${tx.buyerName}.`,
     });
 
     return {
@@ -702,6 +758,7 @@ function transitionMilestoneEscrow(
       transaction: {
         ...tx,
         status: 'REFUNDED',
+        ...(isSlaAutoRefund ? { expiredAutoRefundedAt: nowIso } : {}),
         milestones: updatedMilestones,
         events: [...tx.events, nextEvent],
         ledgerEntries: nextLedgerEntries,
@@ -757,7 +814,7 @@ function transitionMilestoneEscrow(
       };
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = resolveTransitionTimestamp(payload?.timestamp);
     const updatedMilestones = milestones.map((m, idx) =>
       idx === targetIdx ? { ...m, status: 'SHIPPED' as const, shippedAt: nowIso } : m
     );
@@ -844,7 +901,7 @@ function transitionMilestoneEscrow(
       const nextAttempts = currentAttempts + 1;
       const isNowLocked = nextAttempts >= MAX_PIN_ATTEMPTS;
       const remainingAttempts = Math.max(0, MAX_PIN_ATTEMPTS - nextAttempts);
-      const nowIso = new Date().toISOString();
+      const nowIso = resolveTransitionTimestamp(payload?.timestamp);
       const actor = payload?.actorName?.trim() || tx.buyerName;
 
       const securityEvent = appendChainedAuditEvent(tx, {
@@ -898,7 +955,7 @@ function transitionMilestoneEscrow(
     };
   }
 
-  const nowIso = new Date().toISOString();
+  const nowIso = resolveTransitionTimestamp(payload?.timestamp);
   const priorLedgerEntries = getTransactionLedgerEntries(tx);
   const entryContext = {
     id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
@@ -949,6 +1006,9 @@ function transitionMilestoneEscrow(
   const resolvedContractStatus: EscrowStatus = allReleased
     ? nextStatus
     : 'PARTIALLY_RELEASED';
+  const nextSlaExpiresAt = allReleased
+    ? tx.expiresAt
+    : computeSlaExpiresAt(nowIso, normalizeSlaHours(tx.slaHours));
 
   const actor =
     payload?.actorName?.trim() ||
@@ -985,6 +1045,7 @@ function transitionMilestoneEscrow(
     transaction: {
       ...tx,
       status: resolvedContractStatus,
+      expiresAt: nextSlaExpiresAt,
       disputeReason:
         action === 'RESOLVE_SELLER' ? undefined : tx.disputeReason,
       deliveryPin: nextFunded?.deliveryPin ?? target.deliveryPin,
@@ -1074,7 +1135,7 @@ export function transitionEscrow(
       const nextAttempts = currentAttempts + 1;
       const isNowLocked = nextAttempts >= MAX_PIN_ATTEMPTS;
       const remainingAttempts = Math.max(0, MAX_PIN_ATTEMPTS - nextAttempts);
-      const nowIso = new Date().toISOString();
+      const nowIso = resolveTransitionTimestamp(payload?.timestamp);
       const actor = payload?.actorName?.trim() || tx.buyerName;
 
       const securityEvent = appendChainedAuditEvent(tx, {
@@ -1118,7 +1179,7 @@ export function transitionEscrow(
     }
   }
 
-  const nowIso = new Date().toISOString();
+  const nowIso = resolveTransitionTimestamp(payload?.timestamp);
   const { grossMinor, feeMinor, netMinor } = resolveTransactionAmountsMinor(tx);
   const priorLedgerEntries = getTransactionLedgerEntries(tx);
   const entryContext = {
@@ -1133,6 +1194,9 @@ export function transitionEscrow(
   let auditAction = '';
   let detail = '';
   let newLedgerEntry: JournalEntry | null = null;
+  const slaHours = normalizeSlaHours(tx.slaHours);
+  const isSlaAutoRefund =
+    action === 'REFUND' && payload?.auditAction === 'SLA_EXPIRED_AUTO_REFUND';
 
   switch (action) {
     case 'FUND':
@@ -1174,16 +1238,28 @@ export function transitionEscrow(
       ).trim()}"`;
       break;
     case 'REFUND':
-      actor = actor || 'EscrowLink Arbiter';
-      auditAction = 'BUYER_REFUNDED';
-      detail = `Arbiter ruled in favor of buyer. Full refund of ${formatMinorMoney(
-        grossMinor,
-        tx.currency
-      )} returned to ${tx.buyerName}.`;
+      actor =
+        actor ||
+        (isSlaAutoRefund ? 'EscrowLink SLA Watchdog' : 'EscrowLink Arbiter');
+      auditAction = isSlaAutoRefund
+        ? 'SLA_EXPIRED_AUTO_REFUND'
+        : 'BUYER_REFUNDED';
+      detail = isSlaAutoRefund
+        ? `SLA ${slaHours}h expired without shipment. Atomic auto-refund of ${formatMinorMoney(
+            grossMinor,
+            tx.currency
+          )} returned to ${tx.buyerName}.`
+        : `Arbiter ruled in favor of buyer. Full refund of ${formatMinorMoney(
+            grossMinor,
+            tx.currency
+          )} returned to ${tx.buyerName}.`;
       newLedgerEntry = postRefundEntry(
         entryContext,
         grossMinor,
-        payload?.reason?.trim() || 'Escrow refunded to buyer'
+        payload?.reason?.trim() ||
+          (isSlaAutoRefund
+            ? `SLA dispatch window (${slaHours}h) expired without shipment`
+            : 'Escrow refunded to buyer')
       );
       break;
     case 'RESOLVE_SELLER':
@@ -1230,6 +1306,14 @@ export function transitionEscrow(
   const updated: EscrowTransaction = {
     ...tx,
     status: nextStatus,
+    ...(action === 'FUND'
+      ? {
+          slaHours,
+          fundedAt: nowIso,
+          expiresAt: computeSlaExpiresAt(nowIso, slaHours),
+        }
+      : {}),
+    ...(isSlaAutoRefund ? { expiredAutoRefundedAt: nowIso } : {}),
     disputeReason:
       action === 'DISPUTE' ? (payload?.reason ?? '').trim() : tx.disputeReason,
     pinAttempts: action === 'RELEASE' ? 0 : tx.pinAttempts,

@@ -7,6 +7,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   EyeOff,
@@ -33,6 +34,10 @@ import {
   type EscrowAction,
 } from '@/lib/escrow-engine';
 import { fromMinorUnits } from '@/lib/ledger';
+import {
+  evaluateTransactionSla,
+  isSlaRefundEligible,
+} from '@/lib/expiry-engine';
 import { MAX_PIN_ATTEMPTS } from '@/lib/idempotency';
 import type {
   ActorView,
@@ -51,6 +56,7 @@ type EscrowDetailViewProps = {
     action: EscrowAction,
     payload?: { pin?: string; reason?: string; milestoneId?: string }
   ) => { ok: boolean; error?: string };
+  onSimulateSla?: (hours?: number) => { ok: boolean; expiredCount: number };
   onBack: () => void;
 };
 
@@ -177,6 +183,10 @@ const COPY = {
     genesisPrev: 'Genèse',
     copied: 'Copié',
     successMsg: 'Transition enregistrée et scellée dans le registre.',
+    slaTitle: 'Horloge SLA d’expédition (72h)',
+    slaSimBtn: 'Simuler +72h',
+    slaSimSuccess: 'SLA 72h expiré : auto-remboursement atomique exécuté et scellé.',
+    slaSimIneligible: 'Aucune expiration applicable dans cet état.',
   },
   en: {
     back: 'Back to Ledger',
@@ -253,6 +263,10 @@ const COPY = {
     genesisPrev: 'Genesis',
     copied: 'Copied',
     successMsg: 'State transition recorded and sealed in the audit ledger.',
+    slaTitle: 'Dispatch SLA Watchdog (72h)',
+    slaSimBtn: 'Simulate +72h',
+    slaSimSuccess: '72h SLA expired: atomic auto-refund executed and sealed on ledger.',
+    slaSimIneligible: 'No SLA timeout applies in the current contract state.',
   },
 } as const;
 
@@ -327,6 +341,7 @@ export function EscrowDetailView({
   transaction,
   actorView,
   onTransition,
+  onSimulateSla,
   onBack,
 }: EscrowDetailViewProps) {
   const t = COPY[lang];
@@ -362,6 +377,19 @@ export function EscrowDetailView({
     milestoneProgress.remainingGrossMinor,
     transaction.currency
   );
+  const slaEvaluation = evaluateTransactionSla(transaction);
+  const slaEligible = isSlaRefundEligible(transaction);
+
+  const handleSimulateSla = () => {
+    if (!onSimulateSla) return;
+    setFeedback(null);
+    const res = onSimulateSla(slaEvaluation.slaHours);
+    if (res.ok && res.expiredCount > 0) {
+      setFeedback({ type: 'success', message: t.slaSimSuccess });
+    } else {
+      setFeedback({ type: 'error', message: t.slaSimIneligible });
+    }
+  };
 
   const executeTransition = (
     action: EscrowAction,
@@ -586,6 +614,35 @@ export function EscrowDetailView({
           <div className="mt-4 flex items-start gap-2 rounded-lg border border-[#0F766E]/20 bg-[#0F766E]/5 p-3 text-[11px] text-[#0F766E]">
             <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>{t.vaultNote}</span>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border-hairline bg-canvas p-3 text-xs">
+            <div className="flex items-center gap-2">
+              <Clock
+                className={`h-4 w-4 shrink-0 ${
+                  slaEvaluation.state === 'EXPIRED'
+                    ? 'text-dispute'
+                    : slaEvaluation.state === 'WARNING' || slaEligible
+                      ? 'text-amber-800'
+                      : 'text-trust'
+                }`}
+              />
+              <div>
+                <p className="font-semibold text-ink">{t.slaTitle}</p>
+                <p className="text-xs text-ink-muted tabular-nums">
+                  {slaEvaluation.remainingLabel[lang]}
+                </p>
+              </div>
+            </div>
+            {slaEligible && onSimulateSla && (
+              <button
+                type="button"
+                onClick={handleSimulateSla}
+                className="print:hidden rounded-md border border-held/40 bg-held-soft px-2.5 py-1 text-xs font-semibold text-amber-900 transition-colors duration-150 hover:bg-held/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust"
+              >
+                {t.slaSimBtn}
+              </button>
+            )}
           </div>
         </div>
 

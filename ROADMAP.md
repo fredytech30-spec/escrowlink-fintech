@@ -9,7 +9,7 @@
 - [x] [P1-QA] Ajouter la suite de tests unitaires (`node --test`) prouvant conservation des fonds, FSM, PIN lockout et idempotence + CI GitHub Actions — `tests/escrow-ledger.test.mjs`, `package.json`, `.github/workflows/ci.yml`
 - [x] [P2-Milestones] Supporter le Multi-Milestone Staged Escrow (jalons %, PIN par jalon, libération partielle et écritures doubles proportionnelles) — `lib/types.ts`, `lib/escrow-engine.ts`
 - [ ] [P2-Milestones] Ajouter le sélecteur Paiement Unique vs Jalons (30/40/30) avec validation somme = 100 % dans `CreateEscrowModal.tsx` — `components/CreateEscrowModal.tsx`
-- [ ] [P2-Expiry] Implémenter le moteur d'expiration SLA (`72h`, `evaluateExpiredEscrows`, auto-remboursement atomique + simulateur `+72h`) — `lib/expiry-engine.ts`, `lib/escrow-engine.ts`
+- [x] [P2-Expiry] Implémenter le moteur d'expiration SLA (`72h`, `evaluateExpiredEscrows`, auto-remboursement atomique + simulateur `+72h`) — `lib/expiry-engine.ts`, `lib/escrow-engine.ts`
 - [ ] [P2-FX] Créer le moteur FX `XAF ↔ EUR ↔ USD` (parité BEAC `655.957`, spread transparent `45 bps`, comparateur bancaire) — `lib/fx-engine.ts`
 - [ ] [P2-Webhooks] Construire le générateur et vérificateur de Webhooks signés `HMAC-SHA256` (`t=...,v1=...`) + route API — `lib/webhooks.ts`, `app/api/webhooks/verify/route.ts`
 - [ ] [P3-Dispute] Étendre le modèle de litige avec pièces justificatives horodatées SHA-256 et règlement Arbitre *Split Settlement* (ex. 60/40) — `lib/types.ts`, `lib/escrow-engine.ts`

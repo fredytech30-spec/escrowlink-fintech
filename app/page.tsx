@@ -30,6 +30,7 @@ import {
   transitionEscrow,
   type EscrowAction,
 } from '@/lib/escrow-engine';
+import { simulateSlaTimeAdvance } from '@/lib/expiry-engine';
 import { fromMinorUnits } from '@/lib/ledger';
 import type {
   ActorView,
@@ -252,6 +253,21 @@ export default function EscrowLinkApp() {
     return { ok: true };
   }
 
+  function handleSimulateSlaExpiry(
+    txId: string,
+    hours = 72
+  ): { ok: boolean; expiredCount: number } {
+    const simResult = simulateSlaTimeAdvance(transactions, {
+      hours,
+      targetTransactionId: txId,
+    });
+    if (simResult.expiredCount > 0) {
+      setTransactions(simResult.transactions);
+      return { ok: true, expiredCount: simResult.expiredCount };
+    }
+    return { ok: false, expiredCount: 0 };
+  }
+
   function handleResetDemo() {
     setTransactions(SAMPLE_TRANSACTIONS);
     setSelectedId(null);
@@ -309,6 +325,9 @@ export default function EscrowLinkApp() {
             actorView={actorView}
             onTransition={(action, payload) =>
               handleTransition(selectedTransaction.id, action, payload)
+            }
+            onSimulateSla={(hours) =>
+              handleSimulateSlaExpiry(selectedTransaction.id, hours)
             }
             onBack={() => setSelectedId(null)}
           />
