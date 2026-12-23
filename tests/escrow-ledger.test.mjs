@@ -324,4 +324,92 @@ describe('EscrowLink Principal QA Suite — Fund Conservation, FSM, PIN Lockout 
     assert.equal(blockedValidPin.ok, false);
     assert.equal(blockedValidPin.code, 'PIN_LOCKED');
   });
+
+  it('posts double-entry ledger entries automatically on transitionEscrow and prevents float drift in computeSellerWallet', () => {
+    // 1. Sample transactions ship with valid balanced ledger entries
+    for (const sample of SAMPLE_TRANSACTIONS) {
+      assert.ok(Array.isArray(sample.ledgerEntries) && sample.ledgerEntries.length === 1);
+      const tb = computeTrialBalance(sample.ledgerEntries, sample.currency);
+      assert.equal(tb.isBalanced, true);
+      assert.equal(tb.deltaMinor, 0);
+    }
+
+    // 2. Odd-cent contract ($10.01 USD = 1001 cents -> 25 cents fee, 976 cents net)
+    const created = makeEscrow({ amount: 10.01, currency: 'USD', paymentRail: 'card_stripe' });
+    assert.equal(created.feeAmount, 0.25);
+    assert.equal(created.netSellerAmount, 9.76);
+    assert.deepEqual(created.ledgerEntries, []);
+
+    const funded = transitionEscrow(created, 'FUND');
+    assert.equal(funded.ok, true);
+    assert.equal(funded.transaction.ledgerEntries?.length, 1);
+    assert.equal(funded.transaction.ledgerEntries?.[0].entryType, 'ESCROW_FUNDING');
+
+    // Failed SHIP/RELEASE does not post any extra journal entry
+    const badRelease = transitionEscrow(funded.transaction, 'RELEASE', {
+      pin: created.deliveryPin,
+    });
+    assert.equal(badRelease.ok, false);
+    assert.equal(badRelease.transaction.ledgerEntries?.length, 1);
+
+    const shipped = transitionEscrow(funded.transaction, 'SHIP');
+    assert.equal(shipped.ok, true);
+    assert.equal(shipped.transaction.ledgerEntries?.length, 1);
+
+    const wrongPinRelease = transitionEscrow(shipped.transaction, 'RELEASE', {
+      pin: created.deliveryPin === '000000' ? '111111' : '000000',
+    });
+    assert.equal(wrongPinRelease.ok, false);
+    assert.equal(wrongPinRelease.transaction.ledgerEntries?.length, 1);
+
+    const released = transitionEscrow(wrongPinRelease.transaction, 'RELEASE', {
+      pin: created.deliveryPin,
+    });
+    assert.equal(released.ok, true);
+    assert.equal(released.transaction.ledgerEntries?.length, 2);
+    assert.equal(released.transaction.ledgerEntries?.[1].entryType, 'ESCROW_RELEASE');
+
+    const tbReleased = computeTrialBalance(released.transaction.ledgerEntries ?? [], 'USD');
+    assert.equal(tbReleased.isBalanced, true);
+    assert.equal(tbReleased.deltaMinor, 0);
+    assert.equal(tbReleased.accounts.ESCROW_VAULT.normalBalanceMinor, 0);
+    assert.equal(tbReleased.accounts.SELLER_AVAILABLE.normalBalanceMinor, 976);
+    assert.equal(tbReleased.accounts.PLATFORM_FEES.normalBalanceMinor, 25);
+
+    // 3. Refund lifecycle posts ESCROW_REFUND and zeroes ESCROW_VAULT
+    const txRefund = makeEscrow({ amount: 250.55, currency: 'EUR', paymentRail: 'card_stripe' });
+    const rFunded = transitionEscrow(txRefund, 'FUND');
+    const rDisputed = transitionEscrow(rFunded.transaction, 'DISPUTE', {
+      reason: 'Missing components in shipment',
+    });
+    assert.equal(rDisputed.transaction.ledgerEntries?.length, 1);
+    const rRefunded = transitionEscrow(rDisputed.transaction, 'REFUND', {
+      reason: 'Arbiter full refund',
+    });
+    assert.equal(rRefunded.ok, true);
+    assert.equal(rRefunded.transaction.ledgerEntries?.length, 2);
+    assert.equal(rRefunded.transaction.ledgerEntries?.[1].entryType, 'ESCROW_REFUND');
+    const tbRefund = computeTrialBalance(rRefunded.transaction.ledgerEntries ?? [], 'EUR');
+    assert.equal(tbRefund.isBalanced, true);
+    assert.equal(tbRefund.deltaMinor, 0);
+    assert.equal(tbRefund.accounts.ESCROW_VAULT.normalBalanceMinor, 0);
+    assert.equal(tbRefund.accounts.REFUND_CLEARING.normalBalanceMinor, 25055);
+
+    // 4. Zero floating-point drift across 100 odd-cent transactions in computeSellerWallet
+    const releasedBatch = Array.from({ length: 100 }, () => released.transaction);
+    const pendingContract = makeEscrow({ amount: 19.99, currency: 'USD', paymentRail: 'card_stripe' });
+    const pendingFunded = transitionEscrow(pendingContract, 'FUND').transaction;
+
+    const wallet = computeSellerWallet([...releasedBatch, pendingFunded], 'USD');
+    assert.equal(wallet.availableMinor, 97600);
+    assert.equal(wallet.availableBalance, 976);
+    assert.equal(wallet.totalReleasedMinor, 97600);
+    assert.equal(wallet.totalReleased, 976);
+    assert.equal(wallet.pendingEscrowMinor, 1949); // 1999 - 50 fee
+    assert.equal(wallet.pendingEscrowBalance, 19.49);
+    assert.equal(wallet.vaultGrossMinor, 1999);
+    assert.equal(wallet.platformFeesMinor, 2500);
+    assert.equal(wallet.trialBalanceDeltaMinor, 0);
+    assert.equal(wallet.ledgerBalanced, true);
+  });
 });

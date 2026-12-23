@@ -5,17 +5,33 @@ import {
   sha256Hex,
 } from './crypto.ts';
 import { MAX_PIN_ATTEMPTS, constantTimePinEqual } from './idempotency.ts';
+import {
+  DEFAULT_FEE_BPS,
+  LedgerInvariantError,
+  computeFeeSplitMinor,
+  computeTrialBalance,
+  formatMinorMoney,
+  fromMinorUnits,
+  getTransactionLedgerEntries,
+  postFundingEntry,
+  postRefundEntry,
+  postReleaseEntry,
+  resolveTransactionAmountsMinor,
+  toMinorUnits,
+  verifyJournalEntry,
+} from './ledger.ts';
 import type {
   AuditEvent,
   Currency,
   EscrowStatus,
   EscrowTransaction,
+  JournalEntry,
   PaymentRail,
   PinGuardErrorCode,
   WalletSummary,
 } from './types';
 
-export const ESCROW_FEE_RATE = 0.025;
+export const ESCROW_FEE_RATE = DEFAULT_FEE_BPS / 10_000;
 
 export type EscrowAction =
   | 'FUND'
@@ -102,35 +118,13 @@ function buildSeedAuditChain(
   return chain;
 }
 
-function roundCurrency(amount: number, currency: Currency): number {
-  if (currency === 'XAF') {
-    return Math.round(amount);
-  }
-  return Math.round(amount * 100) / 100;
-}
-
-function formatGroupedInteger(value: number): string {
-  const rounded = Math.round(value);
-  return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
-}
-
 export function formatMoney(amount: number, currency: Currency): string {
+  if (!Number.isFinite(amount)) {
+    return formatMinorMoney(0, currency);
+  }
   const isNegative = amount < 0;
-  const abs = Math.abs(amount);
-  const sign = isNegative ? '-' : '';
-
-  if (currency === 'XAF') {
-    return `${sign}${formatGroupedInteger(abs)} XAF`;
-  }
-
-  const fixed = abs.toFixed(2);
-  const [intPart, decPart] = fixed.split('.');
-  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-
-  if (currency === 'EUR') {
-    return `${sign}€${groupedInt}.${decPart}`;
-  }
-  return `${sign}$${groupedInt}.${decPart}`;
+  const absMinor = toMinorUnits(Math.abs(amount), currency);
+  return formatMinorMoney(isNegative ? -absMinor : absMinor, currency);
 }
 
 let sequenceCounter = 1004;
@@ -139,9 +133,14 @@ export function createEscrowTransaction(
   input: CreateEscrowInput
 ): EscrowTransaction {
   sequenceCounter += 1;
-  const normalizedAmount = Math.max(0, roundCurrency(input.amount, input.currency));
-  const feeAmount = roundCurrency(normalizedAmount * ESCROW_FEE_RATE, input.currency);
-  const netSellerAmount = roundCurrency(normalizedAmount - feeAmount, input.currency);
+  const grossMinor = toMinorUnits(Math.max(0, input.amount), input.currency);
+  const { feeMinor, netMinor } = computeFeeSplitMinor(
+    grossMinor,
+    DEFAULT_FEE_BPS
+  );
+  const normalizedAmount = fromMinorUnits(grossMinor, input.currency);
+  const feeAmount = fromMinorUnits(feeMinor, input.currency);
+  const netSellerAmount = fromMinorUnits(netMinor, input.currency);
 
   const nowIso = new Date().toISOString();
   const seed = `${input.title}|${input.buyerName}|${input.sellerName}|${normalizedAmount}|${input.currency}|${sequenceCounter}`;
@@ -157,10 +156,10 @@ export function createEscrowTransaction(
     timestamp: nowIso,
     actor: input.sellerName.trim() || 'Seller',
     action: 'ESCROW_CREATED',
-    detail: `Escrow contract ${reference} initialized for ${formatMoney(
-      normalizedAmount,
+    detail: `Escrow contract ${reference} initialized for ${formatMinorMoney(
+      grossMinor,
       input.currency
-    )} (2.5% fee: ${formatMoney(feeAmount, input.currency)}).`,
+    )} (2.5% fee: ${formatMinorMoney(feeMinor, input.currency)}).`,
     prevHash: GENESIS_PREV_HASH,
   });
 
@@ -182,6 +181,7 @@ export function createEscrowTransaction(
     pinLocked: false,
     createdAt: nowIso,
     events: [initialEvent],
+    ledgerEntries: [],
   };
 }
 
@@ -340,19 +340,30 @@ export function transitionEscrow(
   }
 
   const nowIso = new Date().toISOString();
+  const { grossMinor, feeMinor, netMinor } = resolveTransactionAmountsMinor(tx);
+  const priorLedgerEntries = getTransactionLedgerEntries(tx);
+  const entryContext = {
+    id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
+    transactionId: tx.id,
+    reference: tx.reference,
+    currency: tx.currency,
+    timestamp: nowIso,
+  };
 
   let actor = payload?.actorName?.trim() || '';
   let auditAction = '';
   let detail = '';
+  let newLedgerEntry: JournalEntry | null = null;
 
   switch (action) {
     case 'FUND':
       actor = actor || tx.buyerName;
       auditAction = 'ESCROW_FUNDED';
-      detail = `Buyer locked ${formatMoney(
-        tx.amount,
+      detail = `Buyer locked ${formatMinorMoney(
+        grossMinor,
         tx.currency
       )} into segregated vault via ${tx.paymentRail}.`;
+      newLedgerEntry = postFundingEntry(entryContext, grossMinor, tx.paymentRail);
       break;
     case 'SHIP':
       actor = actor || tx.sellerName;
@@ -362,13 +373,19 @@ export function transitionEscrow(
     case 'RELEASE':
       actor = actor || tx.buyerName;
       auditAction = 'FUNDS_RELEASED';
-      detail = `Delivery PIN verified. Atomic payout of ${formatMoney(
-        tx.netSellerAmount,
+      detail = `Delivery PIN verified. Atomic payout of ${formatMinorMoney(
+        netMinor,
         tx.currency
-      )} settled to ${tx.sellerName} (platform fee: ${formatMoney(
-        tx.feeAmount,
+      )} settled to ${tx.sellerName} (platform fee: ${formatMinorMoney(
+        feeMinor,
         tx.currency
       )}).`;
+      newLedgerEntry = postReleaseEntry(
+        entryContext,
+        grossMinor,
+        netMinor,
+        feeMinor
+      );
       break;
     case 'DISPUTE':
       actor = actor || tx.buyerName;
@@ -380,19 +397,48 @@ export function transitionEscrow(
     case 'REFUND':
       actor = actor || 'EscrowLink Arbiter';
       auditAction = 'BUYER_REFUNDED';
-      detail = `Arbiter ruled in favor of buyer. Full refund of ${formatMoney(
-        tx.amount,
+      detail = `Arbiter ruled in favor of buyer. Full refund of ${formatMinorMoney(
+        grossMinor,
         tx.currency
       )} returned to ${tx.buyerName}.`;
+      newLedgerEntry = postRefundEntry(
+        entryContext,
+        grossMinor,
+        payload?.reason?.trim() || 'Escrow refunded to buyer'
+      );
       break;
     case 'RESOLVE_SELLER':
       actor = actor || 'EscrowLink Arbiter';
       auditAction = 'ARBITER_RELEASED_SELLER';
-      detail = `Arbiter override: dispute resolved in favor of seller. Net payout of ${formatMoney(
-        tx.netSellerAmount,
+      detail = `Arbiter override: dispute resolved in favor of seller. Net payout of ${formatMinorMoney(
+        netMinor,
         tx.currency
       )} released to ${tx.sellerName}.`;
+      newLedgerEntry = postReleaseEntry(
+        entryContext,
+        grossMinor,
+        netMinor,
+        feeMinor
+      );
       break;
+  }
+
+  let nextLedgerEntries = priorLedgerEntries;
+  if (newLedgerEntry) {
+    const check = verifyJournalEntry(newLedgerEntry);
+    if (!check.ok) {
+      throw new LedgerInvariantError(
+        check.error ?? `Unbalanced journal entry generated for ${tx.reference}.`
+      );
+    }
+    nextLedgerEntries = [...priorLedgerEntries, newLedgerEntry];
+  }
+
+  const txTrialBalance = computeTrialBalance(nextLedgerEntries, tx.currency);
+  if (!txTrialBalance.isBalanced || txTrialBalance.deltaMinor !== 0) {
+    throw new LedgerInvariantError(
+      `Trial balance invariant violated on ${tx.reference}: Δ=${txTrialBalance.deltaMinor}.`
+    );
   }
 
   const nextEvent = appendChainedAuditEvent(tx, {
@@ -411,6 +457,7 @@ export function transitionEscrow(
     pinLocked: action === 'RELEASE' ? false : tx.pinLocked,
     pinLockedAt: action === 'RELEASE' ? undefined : tx.pinLockedAt,
     events: [...tx.events, nextEvent],
+    ledgerEntries: nextLedgerEntries,
   };
 
   return {
@@ -423,30 +470,63 @@ export function computeSellerWallet(
   transactions: EscrowTransaction[],
   currency: Currency
 ): WalletSummary {
-  let availableBalance = 0;
-  let pendingEscrowBalance = 0;
-  let totalReleased = 0;
+  const allEntries: JournalEntry[] = [];
+  let pendingEscrowMinor = 0;
 
   for (const tx of transactions) {
     if (tx.currency !== currency) continue;
 
-    if (tx.status === 'RELEASED') {
-      availableBalance += tx.netSellerAmount;
-      totalReleased += tx.netSellerAmount;
-    } else if (
-      tx.status === 'FUNDED' ||
-      tx.status === 'SHIPPED' ||
-      tx.status === 'DISPUTED'
-    ) {
-      pendingEscrowBalance += tx.netSellerAmount;
+    const entries = getTransactionLedgerEntries(tx);
+    const txTrialBalance = computeTrialBalance(entries, currency);
+    if (!txTrialBalance.isBalanced || txTrialBalance.deltaMinor !== 0) {
+      throw new LedgerInvariantError(
+        `Transaction ${tx.reference} failed trial balance invariant (Δ=${txTrialBalance.deltaMinor}).`
+      );
+    }
+
+    allEntries.push(...entries);
+
+    const vaultHeldGrossMinor =
+      txTrialBalance.accounts.ESCROW_VAULT.normalBalanceMinor;
+    if (vaultHeldGrossMinor > 0) {
+      const { grossMinor, netMinor } = resolveTransactionAmountsMinor(tx);
+      if (vaultHeldGrossMinor === grossMinor) {
+        pendingEscrowMinor += netMinor;
+      } else {
+        const stagedSplit = computeFeeSplitMinor(
+          vaultHeldGrossMinor,
+          DEFAULT_FEE_BPS
+        );
+        pendingEscrowMinor += stagedSplit.netMinor;
+      }
     }
   }
 
+  const globalTrialBalance = computeTrialBalance(allEntries, currency);
+  const availableMinor =
+    globalTrialBalance.accounts.SELLER_AVAILABLE.normalBalanceMinor;
+  const totalReleasedMinor =
+    globalTrialBalance.accounts.SELLER_AVAILABLE.creditTotalMinor;
+  const vaultGrossMinor =
+    globalTrialBalance.accounts.ESCROW_VAULT.normalBalanceMinor;
+  const platformFeesMinor =
+    globalTrialBalance.accounts.PLATFORM_FEES.normalBalanceMinor;
+  const refundedMinor =
+    globalTrialBalance.accounts.REFUND_CLEARING.normalBalanceMinor;
+
   return {
-    availableBalance: roundCurrency(availableBalance, currency),
-    pendingEscrowBalance: roundCurrency(pendingEscrowBalance, currency),
-    totalReleased: roundCurrency(totalReleased, currency),
+    availableBalance: fromMinorUnits(availableMinor, currency),
+    pendingEscrowBalance: fromMinorUnits(pendingEscrowMinor, currency),
+    totalReleased: fromMinorUnits(totalReleasedMinor, currency),
     currency,
+    availableMinor,
+    pendingEscrowMinor,
+    totalReleasedMinor,
+    vaultGrossMinor,
+    platformFeesMinor,
+    refundedMinor,
+    trialBalanceDeltaMinor: globalTrialBalance.deltaMinor,
+    ledgerBalanced: globalTrialBalance.isBalanced,
   };
 }
 
@@ -492,6 +572,19 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
           'Courier dispatched from Akwa, Douala to Yaoundé Bastos. Awaiting buyer 6-digit Delivery PIN verification.',
       },
     ]),
+    ledgerEntries: [
+      postFundingEntry(
+        {
+          id: 'je_esc_demo_mbp_01_1',
+          transactionId: 'esc_demo_mbp_01',
+          reference: 'ESC-2026-4821',
+          currency: 'XAF',
+          timestamp: '2026-03-14T09:28:00.000Z',
+        },
+        850000,
+        'mtn_momo'
+      ),
+    ],
   },
   {
     id: 'esc_demo_uiux_02',
@@ -526,6 +619,19 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
           'Buyer locked €1,800.00 into segregated vault via card_stripe.',
       },
     ]),
+    ledgerEntries: [
+      postFundingEntry(
+        {
+          id: 'je_esc_demo_uiux_02_1',
+          transactionId: 'esc_demo_uiux_02',
+          reference: 'ESC-2026-7394',
+          currency: 'EUR',
+          timestamp: '2026-03-13T14:22:00.000Z',
+        },
+        180000,
+        'card_stripe'
+      ),
+    ],
   },
   {
     id: 'esc_demo_logi_03',
@@ -578,5 +684,18 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
           'Settlement frozen and escalated to EscrowLink Arbiter. Reason: "2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release."',
       },
     ]),
+    ledgerEntries: [
+      postFundingEntry(
+        {
+          id: 'je_esc_demo_logi_03_1',
+          transactionId: 'esc_demo_logi_03',
+          reference: 'ESC-2026-9108',
+          currency: 'USD',
+          timestamp: '2026-03-10T09:12:00.000Z',
+        },
+        320000,
+        'card_stripe'
+      ),
+    ],
   },
 ];

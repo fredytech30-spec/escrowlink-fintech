@@ -7,13 +7,16 @@ import {
   computeFeeSplitMinor,
   computeTrialBalance,
   createJournalEntry,
+  deriveCanonicalLedgerEntries,
   formatMinorMoney,
   fromMinorUnits,
+  getTransactionLedgerEntries,
   postFundingEntry,
   postPayoutEntry,
   postRefundEntry,
   postReleaseEntry,
   postSplitSettlementEntry,
+  resolveTransactionAmountsMinor,
   toMinorUnits,
   verifyJournalEntry,
 } from '../lib/ledger.ts';
@@ -197,5 +200,80 @@ describe('Double-Entry Ledger Engine (lib/ledger.ts)', () => {
     assert.equal(check.ok, false);
     assert.equal(check.deltaMinor, 1);
     assert.throws(() => computeTrialBalance([tampered], 'XAF'), LedgerInvariantError);
+  });
+
+  it('resolves minor-unit amounts and derives/validates canonical transaction ledger entries', () => {
+    const resolved = resolveTransactionAmountsMinor({
+      amount: 10.01,
+      feeAmount: 0.25,
+      netSellerAmount: 9.76,
+      currency: 'EUR',
+    });
+    assert.deepEqual(resolved, {
+      grossMinor: 1001,
+      feeMinor: 25,
+      netMinor: 976,
+    });
+
+    // Inconsistent float fields fall back to exact computeFeeSplitMinor
+    const recomputed = resolveTransactionAmountsMinor({
+      amount: 10.01,
+      feeAmount: 0.30,
+      netSellerAmount: 9.70,
+      currency: 'EUR',
+    });
+    assert.deepEqual(recomputed, {
+      grossMinor: 1001,
+      feeMinor: 25,
+      netMinor: 976,
+    });
+
+    const legacyReleased = {
+      id: 'esc_legacy_1',
+      reference: 'ESC-2026-8888',
+      title: 'Legacy Snapshot',
+      category: 'Services',
+      buyerName: 'Buyer A',
+      sellerName: 'Seller B',
+      amount: 100,
+      feeAmount: 2.5,
+      netSellerAmount: 97.5,
+      currency: 'USD',
+      paymentRail: 'card_stripe',
+      status: 'RELEASED',
+      deliveryPin: '123456',
+      createdAt: '2026-12-23T08:00:00.000Z',
+      events: [],
+    };
+    const derived = deriveCanonicalLedgerEntries(legacyReleased);
+    assert.equal(derived.length, 2);
+    assert.equal(derived[0].entryType, 'ESCROW_FUNDING');
+    assert.equal(derived[1].entryType, 'ESCROW_RELEASE');
+
+    const tb = computeTrialBalance(getTransactionLedgerEntries(legacyReleased), 'USD');
+    assert.equal(tb.isBalanced, true);
+    assert.equal(tb.deltaMinor, 0);
+    assert.equal(tb.accounts.ESCROW_VAULT.normalBalanceMinor, 0);
+    assert.equal(tb.accounts.SELLER_AVAILABLE.normalBalanceMinor, 9750);
+    assert.equal(tb.accounts.PLATFORM_FEES.normalBalanceMinor, 250);
+
+    // Rejects stored ledger entries whose currency mismatches the transaction
+    assert.throws(
+      () =>
+        getTransactionLedgerEntries({
+          ...legacyReleased,
+          ledgerEntries: [
+            postFundingEntry(
+              {
+                transactionId: 'esc_legacy_1',
+                reference: 'ESC-2026-8888',
+                currency: 'EUR',
+              },
+              10000
+            ),
+          ],
+        }),
+      LedgerInvariantError
+    );
   });
 });

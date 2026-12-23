@@ -3,6 +3,7 @@ import type {
   AccountCode,
   AccountDefinition,
   Currency,
+  EscrowTransaction,
   JournalEntry,
   JournalEntryType,
   JournalPosting,
@@ -612,4 +613,147 @@ export function computeTrialBalance(
     entryCount,
     accounts,
   };
+}
+
+export type TransactionMinorAmounts = {
+  grossMinor: number;
+  feeMinor: number;
+  netMinor: number;
+};
+
+/**
+ * Resolves exact minor-unit integer amounts (`grossMinor`, `feeMinor`, `netMinor`)
+ * for an EscrowTransaction without floating-point arithmetic, enforcing `feeMinor + netMinor === grossMinor`.
+ */
+export function resolveTransactionAmountsMinor(
+  tx: Pick<EscrowTransaction, 'amount' | 'feeAmount' | 'netSellerAmount' | 'currency'>,
+  feeBps: number = DEFAULT_FEE_BPS
+): TransactionMinorAmounts {
+  const grossMinor = toMinorUnits(Math.max(0, tx.amount), tx.currency);
+  const rawFeeMinor = toMinorUnits(Math.max(0, tx.feeAmount), tx.currency);
+  const rawNetMinor = toMinorUnits(Math.max(0, tx.netSellerAmount), tx.currency);
+
+  if (rawFeeMinor + rawNetMinor === grossMinor) {
+    return {
+      grossMinor,
+      feeMinor: rawFeeMinor,
+      netMinor: rawNetMinor,
+    };
+  }
+
+  return computeFeeSplitMinor(grossMinor, feeBps);
+}
+
+/**
+ * Derives canonical double-entry JournalEntries from an EscrowTransaction's current status
+ * when explicit `ledgerEntries` are absent (e.g., legacy persisted client snapshots).
+ */
+export function deriveCanonicalLedgerEntries(
+  tx: Pick<
+    EscrowTransaction,
+    | 'id'
+    | 'reference'
+    | 'currency'
+    | 'paymentRail'
+    | 'status'
+    | 'amount'
+    | 'feeAmount'
+    | 'netSellerAmount'
+    | 'createdAt'
+    | 'disputeReason'
+    | 'events'
+  >
+): JournalEntry[] {
+  const { grossMinor, feeMinor, netMinor } = resolveTransactionAmountsMinor(tx);
+  if (grossMinor === 0 || tx.status === 'CREATED') {
+    return [];
+  }
+
+  const events = Array.isArray(tx.events) ? tx.events : [];
+  const fundedAt =
+    events.find((ev) => ev.action === 'ESCROW_FUNDED')?.timestamp ?? tx.createdAt;
+
+  const entries: JournalEntry[] = [
+    postFundingEntry(
+      {
+        id: `je_${tx.id}_1`,
+        transactionId: tx.id,
+        reference: tx.reference,
+        currency: tx.currency,
+        timestamp: fundedAt,
+      },
+      grossMinor,
+      tx.paymentRail
+    ),
+  ];
+
+  if (tx.status === 'RELEASED') {
+    const releasedAt =
+      events.find(
+        (ev) =>
+          ev.action === 'FUNDS_RELEASED' || ev.action === 'ARBITER_RELEASED_SELLER'
+      )?.timestamp ?? tx.createdAt;
+
+    entries.push(
+      postReleaseEntry(
+        {
+          id: `je_${tx.id}_2`,
+          transactionId: tx.id,
+          reference: tx.reference,
+          currency: tx.currency,
+          timestamp: releasedAt,
+        },
+        grossMinor,
+        netMinor,
+        feeMinor
+      )
+    );
+  } else if (tx.status === 'REFUNDED') {
+    const refundedAt =
+      events.find((ev) => ev.action === 'BUYER_REFUNDED')?.timestamp ??
+      tx.createdAt;
+
+    entries.push(
+      postRefundEntry(
+        {
+          id: `je_${tx.id}_2`,
+          transactionId: tx.id,
+          reference: tx.reference,
+          currency: tx.currency,
+          timestamp: refundedAt,
+        },
+        grossMinor,
+        tx.disputeReason || 'Escrow refunded to buyer'
+      )
+    );
+  }
+
+  return entries;
+}
+
+/**
+ * Returns verified double-entry JournalEntries for an EscrowTransaction,
+ * validating every stored entry or deriving canonical entries for legacy snapshots.
+ */
+export function getTransactionLedgerEntries(
+  tx: EscrowTransaction
+): JournalEntry[] {
+  if (Array.isArray(tx.ledgerEntries) && tx.ledgerEntries.length > 0) {
+    for (const entry of tx.ledgerEntries) {
+      if (entry.currency !== tx.currency) {
+        throw new LedgerInvariantError(
+          `JournalEntry ${entry.id} currency (${entry.currency}) mismatches transaction ${tx.reference} (${tx.currency}).`
+        );
+      }
+      const check = verifyJournalEntry(entry);
+      if (!check.ok) {
+        throw new LedgerInvariantError(
+          check.error ?? `Corrupted JournalEntry ${entry.id} on ${tx.reference}.`
+        );
+      }
+    }
+    return [...tx.ledgerEntries];
+  }
+
+  return deriveCanonicalLedgerEntries(tx);
 }

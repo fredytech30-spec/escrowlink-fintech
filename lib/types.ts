@@ -129,4 +129,12 @@ export type WalletSummary = {
   pendingEscrowBalance: number;
   totalReleased: number;
   currency: Currency;
+  availableMinor: number;
+  pendingEscrowMinor: number;
+  totalReleasedMinor: number;
+  vaultGrossMinor: number;
+  platformFeesMinor: number;
+  refundedMinor: number;
+  trialBalanceDeltaMinor: number;
+  ledgerBalanced: boolean;
 };
