@@ -131,6 +131,76 @@ export type TrialBalance = {
 
 export type PinGuardErrorCode = 'PIN_REQUIRED' | 'PIN_INVALID' | 'PIN_LOCKED';
 
+export type DisputeParty = 'buyer' | 'seller' | 'arbiter';
+
+export type DisputeEvidenceType =
+  | 'document'
+  | 'photo'
+  | 'tracking'
+  | 'chat_log'
+  | 'inspection_report';
+
+export type DisputeEvidence = {
+  id: string;
+  submittedBy: DisputeParty;
+  actorName: string;
+  type: DisputeEvidenceType;
+  title: string;
+  description: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  /** Optional raw file/payload SHA-256 digest supplied by the client. */
+  contentDigest?: string;
+  /** Canonical SHA-256 digest (`0x...`) over evidence metadata/content for tamper detection. */
+  sha256Hash: string;
+  submittedAt: string;
+};
+
+export type DisputeMessage = {
+  id: string;
+  senderRole: DisputeParty;
+  senderName: string;
+  body: string;
+  sentAt: string;
+  /** Optional reference to an attached DisputeEvidence item. */
+  evidenceId?: string;
+};
+
+export type SplitSettlementBreakdown = {
+  /** Integer seller share percentage (0..100); buyerSharePct = 100 - sellerSharePct. */
+  sellerSharePct: number;
+  buyerSharePct: number;
+  grossVaultMinor: number;
+  sellerGrossMinor: number;
+  feeMinor: number;
+  sellerNetMinor: number;
+  buyerRefundMinor: number;
+  currency: Currency;
+  rationale?: string;
+  settledBy: string;
+  settledAt: string;
+  milestoneId?: string;
+};
+
+export type DisputeResolutionType =
+  | 'BUYER_REFUND'
+  | 'SELLER_RELEASE'
+  | 'SPLIT_SETTLEMENT';
+
+export type DisputeCase = {
+  id: string;
+  openedBy: DisputeParty;
+  openedByName: string;
+  openedAt: string;
+  reason: string;
+  milestoneId?: string;
+  evidence: DisputeEvidence[];
+  messages: DisputeMessage[];
+  resolvedAt?: string;
+  resolutionType?: DisputeResolutionType;
+  splitSettlement?: SplitSettlementBreakdown;
+};
+
 export type AuditEvent = {
   id: string;
   seq: number;
@@ -171,6 +241,7 @@ export type EscrowTransaction = {
   /** ISO-8601 timestamp recorded when SLA auto-refund fired. */
   expiredAutoRefundedAt?: string;
   disputeReason?: string;
+  dispute?: DisputeCase;
   events: AuditEvent[];
   ledgerEntries?: JournalEntry[];
   escrowMode?: EscrowMode;

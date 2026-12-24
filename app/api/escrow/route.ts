@@ -1,8 +1,12 @@
 import { NextResponse } from 'next/server';
 import {
+  addDisputeEvidence,
+  addDisputeMessage,
   createEscrowTransaction,
   transitionEscrow,
   validateMilestoneInputs,
+  type AddDisputeEvidenceInput,
+  type AddDisputeMessageInput,
   type CreateEscrowInput,
   type EscrowAction,
   type TransitionPayload,
@@ -19,6 +23,8 @@ import {
 } from '@/lib/idempotency';
 import type {
   Currency,
+  DisputeEvidenceType,
+  DisputeParty,
   EscrowMilestoneInput,
   EscrowMode,
   EscrowTransaction,
@@ -38,6 +44,19 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set([
   'DISPUTE',
   'REFUND',
   'RESOLVE_SELLER',
+  'SPLIT_SETTLEMENT',
+]);
+const VALID_DISPUTE_PARTIES: ReadonlySet<string> = new Set([
+  'buyer',
+  'seller',
+  'arbiter',
+]);
+const VALID_EVIDENCE_TYPES: ReadonlySet<string> = new Set([
+  'document',
+  'photo',
+  'tracking',
+  'chat_log',
+  'inspection_report',
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -184,11 +203,22 @@ function parseCreateInput(
 
 function parseTransitionPayload(raw: unknown): TransitionPayload | undefined {
   if (!isRecord(raw)) return undefined;
+  const rawShare = raw.sellerSharePct;
+  const parsedShare =
+    typeof rawShare === 'number'
+      ? rawShare
+      : typeof rawShare === 'string' && rawShare.trim() !== ''
+        ? Number(rawShare)
+        : undefined;
   return {
     pin: typeof raw.pin === 'string' ? raw.pin : undefined,
     reason: typeof raw.reason === 'string' ? raw.reason : undefined,
     actorName: typeof raw.actorName === 'string' ? raw.actorName : undefined,
     milestoneId: typeof raw.milestoneId === 'string' ? raw.milestoneId : undefined,
+    sellerSharePct:
+      parsedShare !== undefined && Number.isFinite(parsedShare)
+        ? parsedShare
+        : undefined,
   };
 }
 
@@ -206,13 +236,15 @@ export async function POST(request: Request) {
     if (
       operation !== 'create' &&
       operation !== 'transition' &&
-      operation !== 'evaluate_expiry'
+      operation !== 'evaluate_expiry' &&
+      operation !== 'dispute_evidence' &&
+      operation !== 'dispute_message'
     ) {
       return NextResponse.json(
         {
           ok: false,
           error:
-            'Unsupported operation. Expected "create", "transition", or "evaluate_expiry".',
+            'Unsupported operation. Expected "create", "transition", "evaluate_expiry", "dispute_evidence", or "dispute_message".',
         },
         { status: 400 }
       );
@@ -294,6 +326,100 @@ export async function POST(request: Request) {
           };
         }
 
+        if (operation === 'dispute_evidence') {
+          if (!isEscrowTransaction(rawBody.transaction)) {
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error: 'Valid escrow transaction object is required.',
+              },
+            };
+          }
+          const evInput = isRecord(rawBody.evidence) ? rawBody.evidence : rawBody;
+          if (
+            typeof evInput.submittedBy !== 'string' ||
+            !VALID_DISPUTE_PARTIES.has(evInput.submittedBy)
+          ) {
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error: 'submittedBy must be buyer, seller, or arbiter.',
+              },
+            };
+          }
+          if (
+            typeof evInput.type !== 'string' ||
+            !VALID_EVIDENCE_TYPES.has(evInput.type)
+          ) {
+            return {
+              status: 400,
+              body: { ok: false, error: 'Invalid dispute evidence type.' },
+            };
+          }
+          const payload: AddDisputeEvidenceInput = {
+            submittedBy: evInput.submittedBy as DisputeParty,
+            type: evInput.type as DisputeEvidenceType,
+            title: typeof evInput.title === 'string' ? evInput.title : '',
+            description:
+              typeof evInput.description === 'string' ? evInput.description : '',
+            actorName:
+              typeof evInput.actorName === 'string' ? evInput.actorName : undefined,
+            fileName:
+              typeof evInput.fileName === 'string' ? evInput.fileName : undefined,
+            fileSizeBytes:
+              typeof evInput.fileSizeBytes === 'number'
+                ? evInput.fileSizeBytes
+                : undefined,
+            contentDigest:
+              typeof evInput.contentDigest === 'string'
+                ? evInput.contentDigest
+                : undefined,
+          };
+          const res = addDisputeEvidence(rawBody.transaction, payload);
+          return { status: res.ok ? 200 : 400, body: res };
+        }
+
+        if (operation === 'dispute_message') {
+          if (!isEscrowTransaction(rawBody.transaction)) {
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error: 'Valid escrow transaction object is required.',
+              },
+            };
+          }
+          const msgInput = isRecord(rawBody.message) ? rawBody.message : rawBody;
+          if (
+            typeof msgInput.senderRole !== 'string' ||
+            !VALID_DISPUTE_PARTIES.has(msgInput.senderRole)
+          ) {
+            return {
+              status: 400,
+              body: {
+                ok: false,
+                error: 'senderRole must be buyer, seller, or arbiter.',
+              },
+            };
+          }
+          const payload: AddDisputeMessageInput = {
+            senderRole: msgInput.senderRole as DisputeParty,
+            senderName:
+              typeof msgInput.senderName === 'string'
+                ? msgInput.senderName
+                : undefined,
+            body: typeof msgInput.body === 'string' ? msgInput.body : '',
+            evidenceId:
+              typeof msgInput.evidenceId === 'string'
+                ? msgInput.evidenceId
+                : undefined,
+          };
+          const res = addDisputeMessage(rawBody.transaction, payload);
+          return { status: res.ok ? 200 : 400, body: res };
+        }
+
         if (!isEscrowTransaction(rawBody.transaction)) {
           return {
             status: 400,
@@ -310,7 +436,7 @@ export async function POST(request: Request) {
             body: {
               ok: false,
               error:
-                'Action must be one of FUND, SHIP, RELEASE, DISPUTE, REFUND, or RESOLVE_SELLER.',
+                'Action must be one of FUND, SHIP, RELEASE, DISPUTE, REFUND, RESOLVE_SELLER, or SPLIT_SETTLEMENT.',
             },
           };
         }

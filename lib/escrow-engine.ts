@@ -17,6 +17,7 @@ import {
   postFundingEntry,
   postRefundEntry,
   postReleaseEntry,
+  postSplitSettlementEntry,
   resolveTransactionAmountsMinor,
   toMinorUnits,
   verifyJournalEntry,
@@ -24,6 +25,12 @@ import {
 import type {
   AuditEvent,
   Currency,
+  DisputeCase,
+  DisputeEvidence,
+  DisputeEvidenceType,
+  DisputeMessage,
+  DisputeParty,
+  DisputeResolutionType,
   EscrowMilestone,
   EscrowMilestoneInput,
   EscrowMode,
@@ -32,6 +39,7 @@ import type {
   JournalEntry,
   PaymentRail,
   PinGuardErrorCode,
+  SplitSettlementBreakdown,
   WalletSummary,
 } from './types';
 
@@ -84,7 +92,8 @@ export type EscrowAction =
   | 'RELEASE'
   | 'DISPUTE'
   | 'REFUND'
-  | 'RESOLVE_SELLER';
+  | 'RESOLVE_SELLER'
+  | 'SPLIT_SETTLEMENT';
 
 export type CreateEscrowInput = {
   title: string;
@@ -106,6 +115,8 @@ export type TransitionPayload = {
   milestoneId?: string;
   timestamp?: string;
   auditAction?: 'BUYER_REFUNDED' | 'SLA_EXPIRED_AUTO_REFUND';
+  /** Integer seller share percentage (0..100) for arbiter SPLIT_SETTLEMENT. */
+  sellerSharePct?: number;
 };
 
 export type TransitionCode =
@@ -113,7 +124,10 @@ export type TransitionCode =
   | 'ALREADY_IN_STATE'
   | 'INVALID_TRANSITION'
   | 'DISPUTE_REASON_REQUIRED'
-  | 'MILESTONE_NOT_FOUND';
+  | 'MILESTONE_NOT_FOUND'
+  | 'INVALID_SPLIT_PERCENTAGE'
+  | 'DISPUTE_NOT_OPEN'
+  | 'DISPUTE_INPUT_INVALID';
 
 export type TransitionResult = {
   ok: boolean;
@@ -484,6 +498,7 @@ const VALID_TRANSITIONS: Record<EscrowAction, EscrowStatus[]> = {
   DISPUTE: ['FUNDED', 'SHIPPED', 'PARTIALLY_RELEASED'],
   REFUND: ['DISPUTED', 'FUNDED', 'PARTIALLY_RELEASED'],
   RESOLVE_SELLER: ['DISPUTED'],
+  SPLIT_SETTLEMENT: ['DISPUTED'],
 };
 
 const TARGET_STATUS: Record<EscrowAction, EscrowStatus> = {
@@ -493,7 +508,477 @@ const TARGET_STATUS: Record<EscrowAction, EscrowStatus> = {
   DISPUTE: 'DISPUTED',
   REFUND: 'REFUNDED',
   RESOLVE_SELLER: 'RELEASED',
+  SPLIT_SETTLEMENT: 'RELEASED',
 };
+
+const VALID_DISPUTE_PARTIES: ReadonlySet<string> = new Set([
+  'buyer',
+  'seller',
+  'arbiter',
+]);
+const VALID_EVIDENCE_TYPES: ReadonlySet<string> = new Set([
+  'document',
+  'photo',
+  'tracking',
+  'chat_log',
+  'inspection_report',
+]);
+
+export type SplitSettlementCalculation = {
+  sellerSharePct: number;
+  buyerSharePct: number;
+  grossVaultMinor: number;
+  sellerGrossMinor: number;
+  feeMinor: number;
+  sellerNetMinor: number;
+  buyerRefundMinor: number;
+};
+
+/**
+ * Computes exact minor-unit Arbiter split settlement allocations using BigInt arithmetic.
+ * Platform fees are assessed proportionally on the seller's awarded gross share, ensuring
+ * `sellerNetMinor + feeMinor + buyerRefundMinor === grossVaultMinor` with zero float drift.
+ */
+export function computeSplitSettlementAmountsMinor(
+  grossVaultMinor: number,
+  sellerSharePct: number,
+  feeBps: number = DEFAULT_FEE_BPS
+): SplitSettlementCalculation {
+  if (!Number.isSafeInteger(grossVaultMinor) || grossVaultMinor <= 0) {
+    throw new LedgerInvariantError(
+      `Split settlement requires positive minor vault balance; received ${String(grossVaultMinor)}.`
+    );
+  }
+  if (
+    !Number.isSafeInteger(sellerSharePct) ||
+    sellerSharePct < 0 ||
+    sellerSharePct > 100
+  ) {
+    throw new LedgerInvariantError(
+      `sellerSharePct must be an integer between 0 and 100; received ${String(sellerSharePct)}.`
+    );
+  }
+
+  const grossBig = BigInt(grossVaultMinor);
+  const pctBig = BigInt(sellerSharePct);
+  const rawSellerGross = Number((grossBig * pctBig + BigInt(50)) / BigInt(100));
+  const sellerGrossMinor = Math.max(0, Math.min(grossVaultMinor, rawSellerGross));
+  const buyerRefundMinor = grossVaultMinor - sellerGrossMinor;
+
+  const { feeMinor, netMinor: sellerNetMinor } = computeFeeSplitMinor(
+    sellerGrossMinor,
+    feeBps
+  );
+
+  return {
+    sellerSharePct,
+    buyerSharePct: 100 - sellerSharePct,
+    grossVaultMinor,
+    sellerGrossMinor,
+    feeMinor,
+    sellerNetMinor,
+    buyerRefundMinor,
+  };
+}
+
+/**
+ * Produces a canonical `0x...` SHA-256 integrity digest over a dispute evidence submission.
+ */
+export function computeDisputeEvidenceHash(params: {
+  transactionId: string;
+  submittedBy: DisputeParty;
+  type: DisputeEvidenceType;
+  title: string;
+  description: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  contentDigest?: string;
+  submittedAt: string;
+}): string {
+  const fields = [
+    params.transactionId,
+    params.submittedBy,
+    params.type,
+    params.title.trim(),
+    params.description.trim(),
+    params.fileName?.trim() ?? '',
+    params.fileSizeBytes !== undefined ? String(params.fileSizeBytes) : '',
+    params.contentDigest?.trim() ?? '',
+    params.submittedAt,
+  ];
+  const canonical = fields
+    .map((value, idx) => `${idx}:${value.length}:${value}`)
+    .join('|');
+  return `0x${sha256Hex(`evidence:${canonical}`)}`;
+}
+
+/**
+ * Verifies that a stored DisputeEvidence record carries an authentic SHA-256 digest.
+ */
+export function verifyDisputeEvidenceHash(
+  transactionId: string,
+  evidence: DisputeEvidence
+): boolean {
+  if (!isValidSha256Prefixed(evidence.sha256Hash)) return false;
+  const expected = computeDisputeEvidenceHash({
+    transactionId,
+    submittedBy: evidence.submittedBy,
+    type: evidence.type,
+    title: evidence.title,
+    description: evidence.description,
+    fileName: evidence.fileName,
+    fileSizeBytes: evidence.fileSizeBytes,
+    contentDigest: evidence.contentDigest,
+    submittedAt: evidence.submittedAt,
+  });
+  return evidence.sha256Hash.toLowerCase() === expected.toLowerCase();
+}
+
+function ensureDisputeCase(
+  tx: EscrowTransaction,
+  fallback: {
+    openedBy?: DisputeParty;
+    openedByName?: string;
+    openedAt: string;
+    reason?: string;
+    milestoneId?: string;
+  }
+): DisputeCase {
+  if (tx.dispute) {
+    return tx.dispute;
+  }
+  const openEvent = tx.events.find((ev) => ev.action === 'DISPUTE_OPENED');
+  const reason =
+    fallback.reason?.trim() ||
+    tx.disputeReason?.trim() ||
+    'Disputed contract escalated to EscrowLink Arbiter';
+  return {
+    id: `dsp_${tx.id}_${tx.events.length + 1}`,
+    openedBy: fallback.openedBy ?? 'buyer',
+    openedByName:
+      fallback.openedByName?.trim() || openEvent?.actor || tx.buyerName,
+    openedAt: openEvent?.timestamp || fallback.openedAt,
+    reason,
+    ...(fallback.milestoneId ? { milestoneId: fallback.milestoneId } : {}),
+    evidence: [],
+    messages: [],
+  };
+}
+
+function appendVerifiedLedgerEntry(
+  tx: EscrowTransaction,
+  priorEntries: JournalEntry[],
+  newEntry: JournalEntry | null
+): JournalEntry[] {
+  let nextEntries = priorEntries;
+  if (newEntry) {
+    const check = verifyJournalEntry(newEntry);
+    if (!check.ok) {
+      throw new LedgerInvariantError(
+        check.error ?? `Unbalanced journal entry generated for ${tx.reference}.`
+      );
+    }
+    nextEntries = [...priorEntries, newEntry];
+  }
+
+  const tb = computeTrialBalance(nextEntries, tx.currency);
+  if (!tb.isBalanced || tb.deltaMinor !== 0) {
+    throw new LedgerInvariantError(
+      `Trial balance invariant violated on ${tx.reference}: Δ=${tb.deltaMinor}.`
+    );
+  }
+  return nextEntries;
+}
+
+function buildSplitSettlementEntryAndBreakdown(params: {
+  tx: EscrowTransaction;
+  entryContext: {
+    id: string;
+    transactionId: string;
+    reference: string;
+    currency: Currency;
+    timestamp: string;
+  };
+  grossVaultMinor: number;
+  sellerSharePct: number;
+  settledBy: string;
+  rationale?: string;
+  milestoneId?: string;
+}): {
+  entry: JournalEntry;
+  breakdown: SplitSettlementBreakdown;
+  resolutionType: DisputeResolutionType;
+  auditDetail: string;
+} {
+  const calc = computeSplitSettlementAmountsMinor(
+    params.grossVaultMinor,
+    params.sellerSharePct
+  );
+  const breakdown: SplitSettlementBreakdown = {
+    ...calc,
+    currency: params.tx.currency,
+    ...(params.rationale ? { rationale: params.rationale } : {}),
+    settledBy: params.settledBy,
+    settledAt: params.entryContext.timestamp,
+    ...(params.milestoneId ? { milestoneId: params.milestoneId } : {}),
+  };
+
+  let entry: JournalEntry;
+  let resolutionType: DisputeResolutionType;
+
+  if (calc.sellerSharePct === 0) {
+    resolutionType = 'BUYER_REFUND';
+    entry = postRefundEntry(
+      params.entryContext,
+      calc.grossVaultMinor,
+      params.rationale || 'Arbiter split settlement (0% seller / 100% buyer refund)'
+    );
+  } else if (calc.sellerSharePct === 100) {
+    resolutionType = 'SELLER_RELEASE';
+    entry = postReleaseEntry(
+      params.entryContext,
+      calc.grossVaultMinor,
+      calc.sellerNetMinor,
+      calc.feeMinor,
+      params.rationale || 'Arbiter split settlement (100% seller / 0% buyer refund)'
+    );
+  } else {
+    resolutionType = 'SPLIT_SETTLEMENT';
+    entry = postSplitSettlementEntry(params.entryContext, {
+      grossMinor: calc.grossVaultMinor,
+      sellerNetMinor: calc.sellerNetMinor,
+      feeMinor: calc.feeMinor,
+      buyerRefundMinor: calc.buyerRefundMinor,
+    });
+  }
+
+  const scopePrefix = params.milestoneId
+    ? `[Milestone Split ${calc.sellerSharePct}/${calc.buyerSharePct}] `
+    : `[Split ${calc.sellerSharePct}/${calc.buyerSharePct}] `;
+  const auditDetail =
+    `${scopePrefix}Arbiter settled ${formatMinorMoney(calc.grossVaultMinor, params.tx.currency)}: ` +
+    `${formatMinorMoney(calc.sellerNetMinor, params.tx.currency)} net to ${params.tx.sellerName} ` +
+    `(fee: ${formatMinorMoney(calc.feeMinor, params.tx.currency)}), ` +
+    `${formatMinorMoney(calc.buyerRefundMinor, params.tx.currency)} refunded to ${params.tx.buyerName}.` +
+    (params.rationale ? ` Rationale: "${params.rationale}"` : '');
+
+  return { entry, breakdown, resolutionType, auditDetail };
+}
+
+export type AddDisputeEvidenceInput = {
+  submittedBy: DisputeParty;
+  actorName?: string;
+  type: DisputeEvidenceType;
+  title: string;
+  description: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  contentDigest?: string;
+  timestamp?: string;
+};
+
+export type AddDisputeMessageInput = {
+  senderRole: DisputeParty;
+  senderName?: string;
+  body: string;
+  evidenceId?: string;
+  timestamp?: string;
+};
+
+export function addDisputeEvidence(
+  tx: EscrowTransaction,
+  input: AddDisputeEvidenceInput
+):
+  | { ok: true; evidence: DisputeEvidence; transaction: EscrowTransaction }
+  | { ok: false; code: TransitionCode; error: string; transaction: EscrowTransaction } {
+  if (tx.status !== 'DISPUTED') {
+    return {
+      ok: false,
+      code: 'DISPUTE_NOT_OPEN',
+      error: `Cannot attach dispute evidence while contract status is ${tx.status}.`,
+      transaction: tx,
+    };
+  }
+
+  if (!VALID_DISPUTE_PARTIES.has(input.submittedBy)) {
+    return {
+      ok: false,
+      code: 'DISPUTE_INPUT_INVALID',
+      error: 'submittedBy must be buyer, seller, or arbiter.',
+      transaction: tx,
+    };
+  }
+  if (!VALID_EVIDENCE_TYPES.has(input.type)) {
+    return {
+      ok: false,
+      code: 'DISPUTE_INPUT_INVALID',
+      error: 'Invalid dispute evidence type.',
+      transaction: tx,
+    };
+  }
+
+  const title = input.title.trim();
+  const description = input.description.trim();
+  if (title.length < 3) {
+    return {
+      ok: false,
+      code: 'DISPUTE_INPUT_INVALID',
+      error: 'Evidence title must be at least 3 characters.',
+      transaction: tx,
+    };
+  }
+  if (description.length < 4) {
+    return {
+      ok: false,
+      code: 'DISPUTE_INPUT_INVALID',
+      error: 'Evidence description must be at least 4 characters.',
+      transaction: tx,
+    };
+  }
+
+  const nowIso = resolveTransitionTimestamp(input.timestamp);
+  const defaultActor =
+    input.submittedBy === 'buyer'
+      ? tx.buyerName
+      : input.submittedBy === 'seller'
+        ? tx.sellerName
+        : 'EscrowLink Arbiter';
+  const actorName = input.actorName?.trim() || defaultActor;
+  const fileName = input.fileName?.trim() || undefined;
+  const fileSizeBytes =
+    typeof input.fileSizeBytes === 'number' &&
+    Number.isFinite(input.fileSizeBytes) &&
+    input.fileSizeBytes >= 0
+      ? Math.floor(input.fileSizeBytes)
+      : undefined;
+  const contentDigest = input.contentDigest?.trim() || undefined;
+
+  const baseCase = ensureDisputeCase(tx, { openedAt: nowIso });
+  const sha256Hash = computeDisputeEvidenceHash({
+    transactionId: tx.id,
+    submittedBy: input.submittedBy,
+    type: input.type,
+    title,
+    description,
+    fileName,
+    fileSizeBytes,
+    contentDigest,
+    submittedAt: nowIso,
+  });
+
+  const evidence: DisputeEvidence = {
+    id: `evd_${tx.id}_${baseCase.evidence.length + 1}`,
+    submittedBy: input.submittedBy,
+    actorName,
+    type: input.type,
+    title,
+    description,
+    ...(fileName ? { fileName } : {}),
+    ...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
+    ...(contentDigest ? { contentDigest } : {}),
+    sha256Hash,
+    submittedAt: nowIso,
+  };
+
+  const nextEvent = appendChainedAuditEvent(tx, {
+    timestamp: nowIso,
+    actor: actorName,
+    action: 'DISPUTE_EVIDENCE_ADDED',
+    detail: `Attached ${input.type} evidence "${title}" (SHA-256: ${sha256Hash.slice(0, 14)}...).`,
+  });
+
+  const updatedDispute: DisputeCase = {
+    ...baseCase,
+    evidence: [...baseCase.evidence, evidence],
+  };
+
+  return {
+    ok: true,
+    evidence,
+    transaction: {
+      ...tx,
+      dispute: updatedDispute,
+      events: [...tx.events, nextEvent],
+    },
+  };
+}
+
+export function addDisputeMessage(
+  tx: EscrowTransaction,
+  input: AddDisputeMessageInput
+):
+  | { ok: true; message: DisputeMessage; transaction: EscrowTransaction }
+  | { ok: false; code: TransitionCode; error: string; transaction: EscrowTransaction } {
+  if (tx.status !== 'DISPUTED') {
+    return {
+      ok: false,
+      code: 'DISPUTE_NOT_OPEN',
+      error: `Cannot post dispute message while contract status is ${tx.status}.`,
+      transaction: tx,
+    };
+  }
+
+  if (!VALID_DISPUTE_PARTIES.has(input.senderRole)) {
+    return {
+      ok: false,
+      code: 'DISPUTE_INPUT_INVALID',
+      error: 'senderRole must be buyer, seller, or arbiter.',
+      transaction: tx,
+    };
+  }
+
+  const body = input.body.trim();
+  if (body.length < 2) {
+    return {
+      ok: false,
+      code: 'DISPUTE_INPUT_INVALID',
+      error: 'Dispute message body must be at least 2 characters.',
+      transaction: tx,
+    };
+  }
+
+  const nowIso = resolveTransitionTimestamp(input.timestamp);
+  const defaultSender =
+    input.senderRole === 'buyer'
+      ? tx.buyerName
+      : input.senderRole === 'seller'
+        ? tx.sellerName
+        : 'EscrowLink Arbiter';
+  const senderName = input.senderName?.trim() || defaultSender;
+  const baseCase = ensureDisputeCase(tx, { openedAt: nowIso });
+  const evidenceId = input.evidenceId?.trim() || undefined;
+
+  const message: DisputeMessage = {
+    id: `msg_${tx.id}_${baseCase.messages.length + 1}`,
+    senderRole: input.senderRole,
+    senderName,
+    body,
+    sentAt: nowIso,
+    ...(evidenceId ? { evidenceId } : {}),
+  };
+
+  const nextEvent = appendChainedAuditEvent(tx, {
+    timestamp: nowIso,
+    actor: senderName,
+    action: 'DISPUTE_MESSAGE_POSTED',
+    detail: `Dispute thread note (${input.senderRole}): "${body.slice(0, 120)}${body.length > 120 ? '...' : ''}"`,
+  });
+
+  const updatedDispute: DisputeCase = {
+    ...baseCase,
+    messages: [...baseCase.messages, message],
+  };
+
+  return {
+    ok: true,
+    message,
+    transaction: {
+      ...tx,
+      dispute: updatedDispute,
+      events: [...tx.events, nextEvent],
+    },
+  };
+}
 
 function appendChainedAuditEvent(
   tx: EscrowTransaction,
@@ -551,7 +1036,7 @@ function resolveTargetMilestoneForAction(
   } else if (action === 'DISPUTE') {
     idx = milestones.findIndex((m) => m.status === 'SHIPPED');
     if (idx === -1) idx = milestones.findIndex((m) => m.status === 'FUNDED');
-  } else if (action === 'RESOLVE_SELLER') {
+  } else if (action === 'RESOLVE_SELLER' || action === 'SPLIT_SETTLEMENT') {
     idx = milestones.findIndex((m) => m.status === 'DISPUTED');
   }
 
@@ -667,6 +1152,13 @@ function transitionMilestoneEscrow(
         : m
     );
     const actor = payload?.actorName?.trim() || tx.buyerName;
+    const dispute = ensureDisputeCase(tx, {
+      openedBy: 'buyer',
+      openedByName: actor,
+      openedAt: nowIso,
+      reason,
+      milestoneId: target.id,
+    });
     const nextEvent = appendChainedAuditEvent(tx, {
       timestamp: nowIso,
       actor,
@@ -681,6 +1173,7 @@ function transitionMilestoneEscrow(
         ...tx,
         status: 'DISPUTED',
         disputeReason: reason,
+        dispute: { ...dispute, reason, milestoneId: target.id },
         milestones: updatedMilestones,
         events: [...tx.events, nextEvent],
       },
@@ -759,6 +1252,15 @@ function transitionMilestoneEscrow(
         ...tx,
         status: 'REFUNDED',
         ...(isSlaAutoRefund ? { expiredAutoRefundedAt: nowIso } : {}),
+        ...(tx.dispute
+          ? {
+              dispute: {
+                ...tx.dispute,
+                resolvedAt: nowIso,
+                resolutionType: 'BUYER_REFUND' as const,
+              },
+            }
+          : {}),
         milestones: updatedMilestones,
         events: [...tx.events, nextEvent],
         ledgerEntries: nextLedgerEntries,
@@ -766,7 +1268,7 @@ function transitionMilestoneEscrow(
     };
   }
 
-  // SHIP, RELEASE, or RESOLVE_SELLER target a specific milestone
+  // SHIP, RELEASE, RESOLVE_SELLER, or SPLIT_SETTLEMENT target a specific milestone
   const targetRes = resolveTargetMilestoneForAction(
     tx,
     milestones,
@@ -944,14 +1446,129 @@ function transitionMilestoneEscrow(
     }
   }
 
-  // Valid RELEASE or RESOLVE_SELLER on `target` milestone
-  if (action === 'RESOLVE_SELLER' && target.status !== 'DISPUTED') {
+  // Valid RELEASE, RESOLVE_SELLER, or SPLIT_SETTLEMENT on `target` milestone
+  if (
+    (action === 'RESOLVE_SELLER' || action === 'SPLIT_SETTLEMENT') &&
+    target.status !== 'DISPUTED'
+  ) {
     return {
       ok: false,
       code: 'INVALID_TRANSITION',
       error: `Milestone ${target.index} is not in DISPUTED state.`,
       milestoneId: target.id,
       transaction: tx,
+    };
+  }
+
+  if (action === 'SPLIT_SETTLEMENT') {
+    const sharePct = payload?.sellerSharePct;
+    if (
+      typeof sharePct !== 'number' ||
+      !Number.isSafeInteger(sharePct) ||
+      sharePct < 0 ||
+      sharePct > 100
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_SPLIT_PERCENTAGE',
+        error: 'sellerSharePct must be an integer between 0 and 100.',
+        milestoneId: target.id,
+        transaction: tx,
+      };
+    }
+
+    const nowIso = resolveTransitionTimestamp(payload?.timestamp);
+    const priorLedgerEntries = getTransactionLedgerEntries(tx);
+    const entryContext = {
+      id: `je_${tx.id}_${priorLedgerEntries.length + 1}`,
+      transactionId: tx.id,
+      reference: tx.reference,
+      currency: tx.currency,
+      timestamp: nowIso,
+    };
+    const actor = payload?.actorName?.trim() || 'EscrowLink Arbiter';
+    const { entry, breakdown, resolutionType, auditDetail } =
+      buildSplitSettlementEntryAndBreakdown({
+        tx,
+        entryContext,
+        grossVaultMinor: target.amountMinor,
+        sellerSharePct: sharePct,
+        settledBy: actor,
+        rationale: payload?.reason?.trim(),
+        milestoneId: target.id,
+      });
+
+    const nextLedgerEntries = appendVerifiedLedgerEntry(
+      tx,
+      priorLedgerEntries,
+      entry
+    );
+
+    const terminalMilestoneStatus: 'RELEASED' | 'REFUNDED' =
+      sharePct === 0 ? 'REFUNDED' : 'RELEASED';
+    const updatedMilestones = milestones.map((m, idx) =>
+      idx === targetIdx
+        ? {
+            ...m,
+            status: terminalMilestoneStatus,
+            ...(terminalMilestoneStatus === 'RELEASED'
+              ? { releasedAt: nowIso }
+              : { refundedAt: nowIso }),
+            pinAttempts: 0,
+            pinLocked: false,
+            pinLockedAt: undefined,
+            disputeReason: undefined,
+          }
+        : m
+    );
+
+    const nextFunded = updatedMilestones.find((m) => m.status === 'FUNDED');
+    const allTerminal = updatedMilestones.every(
+      (m) => m.status === 'RELEASED' || m.status === 'REFUNDED'
+    );
+    const allRefunded = updatedMilestones.every((m) => m.status === 'REFUNDED');
+    const resolvedContractStatus: EscrowStatus = !allTerminal
+      ? 'PARTIALLY_RELEASED'
+      : allRefunded
+        ? 'REFUNDED'
+        : 'RELEASED';
+    const nextSlaExpiresAt = allTerminal
+      ? tx.expiresAt
+      : computeSlaExpiresAt(nowIso, normalizeSlaHours(tx.slaHours));
+
+    const baseDispute = ensureDisputeCase(tx, {
+      openedAt: nowIso,
+      milestoneId: target.id,
+    });
+    const nextEvent = appendChainedAuditEvent(tx, {
+      timestamp: nowIso,
+      actor,
+      action: 'ARBITER_SPLIT_SETTLEMENT',
+      detail: auditDetail,
+    });
+
+    return {
+      ok: true,
+      milestoneId: target.id,
+      transaction: {
+        ...tx,
+        status: resolvedContractStatus,
+        expiresAt: nextSlaExpiresAt,
+        disputeReason: undefined,
+        dispute: {
+          ...baseDispute,
+          resolvedAt: nowIso,
+          resolutionType,
+          splitSettlement: breakdown,
+        },
+        deliveryPin: nextFunded?.deliveryPin ?? target.deliveryPin,
+        pinAttempts: 0,
+        pinLocked: false,
+        pinLockedAt: undefined,
+        milestones: updatedMilestones,
+        events: [...tx.events, nextEvent],
+        ledgerEntries: nextLedgerEntries,
+      },
     };
   }
 
@@ -1048,6 +1665,15 @@ function transitionMilestoneEscrow(
       expiresAt: nextSlaExpiresAt,
       disputeReason:
         action === 'RESOLVE_SELLER' ? undefined : tx.disputeReason,
+      ...(action === 'RESOLVE_SELLER' && tx.dispute
+        ? {
+            dispute: {
+              ...tx.dispute,
+              resolvedAt: nowIso,
+              resolutionType: 'SELLER_RELEASE' as const,
+            },
+          }
+        : {}),
       deliveryPin: nextFunded?.deliveryPin ?? target.deliveryPin,
       pinAttempts: 0,
       pinLocked: false,
@@ -1179,6 +1805,23 @@ export function transitionEscrow(
     }
   }
 
+  if (action === 'SPLIT_SETTLEMENT') {
+    const sharePct = payload?.sellerSharePct;
+    if (
+      typeof sharePct !== 'number' ||
+      !Number.isSafeInteger(sharePct) ||
+      sharePct < 0 ||
+      sharePct > 100
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_SPLIT_PERCENTAGE',
+        error: 'sellerSharePct must be an integer between 0 and 100.',
+        transaction: tx,
+      };
+    }
+  }
+
   const nowIso = resolveTransitionTimestamp(payload?.timestamp);
   const { grossMinor, feeMinor, netMinor } = resolveTransactionAmountsMinor(tx);
   const priorLedgerEntries = getTransactionLedgerEntries(tx);
@@ -1194,6 +1837,8 @@ export function transitionEscrow(
   let auditAction = '';
   let detail = '';
   let newLedgerEntry: JournalEntry | null = null;
+  let resolvedStatus: EscrowStatus = nextStatus;
+  let nextDispute: DisputeCase | undefined = tx.dispute;
   const slaHours = normalizeSlaHours(tx.slaHours);
   const isSlaAutoRefund =
     action === 'REFUND' && payload?.auditAction === 'SLA_EXPIRED_AUTO_REFUND';
@@ -1230,13 +1875,20 @@ export function transitionEscrow(
         feeMinor
       );
       break;
-    case 'DISPUTE':
+    case 'DISPUTE': {
+      const reason = (payload?.reason ?? '').trim();
       actor = actor || tx.buyerName;
       auditAction = 'DISPUTE_OPENED';
-      detail = `Settlement frozen and escalated to EscrowLink Arbiter. Reason: "${(
-        payload?.reason ?? ''
-      ).trim()}"`;
+      detail = `Settlement frozen and escalated to EscrowLink Arbiter. Reason: "${reason}"`;
+      const baseDispute = ensureDisputeCase(tx, {
+        openedBy: 'buyer',
+        openedByName: actor,
+        openedAt: nowIso,
+        reason,
+      });
+      nextDispute = { ...baseDispute, reason };
       break;
+    }
     case 'REFUND':
       actor =
         actor ||
@@ -1261,6 +1913,13 @@ export function transitionEscrow(
             ? `SLA dispatch window (${slaHours}h) expired without shipment`
             : 'Escrow refunded to buyer')
       );
+      if (tx.dispute) {
+        nextDispute = {
+          ...tx.dispute,
+          resolvedAt: nowIso,
+          resolutionType: 'BUYER_REFUND',
+        };
+      }
       break;
     case 'RESOLVE_SELLER':
       actor = actor || 'EscrowLink Arbiter';
@@ -1275,26 +1934,48 @@ export function transitionEscrow(
         netMinor,
         feeMinor
       );
+      if (tx.dispute) {
+        nextDispute = {
+          ...tx.dispute,
+          resolvedAt: nowIso,
+          resolutionType: 'SELLER_RELEASE',
+        };
+      }
       break;
-  }
-
-  let nextLedgerEntries = priorLedgerEntries;
-  if (newLedgerEntry) {
-    const check = verifyJournalEntry(newLedgerEntry);
-    if (!check.ok) {
-      throw new LedgerInvariantError(
-        check.error ?? `Unbalanced journal entry generated for ${tx.reference}.`
-      );
+    case 'SPLIT_SETTLEMENT': {
+      const priorTb = computeTrialBalance(priorLedgerEntries, tx.currency);
+      const vaultMinor =
+        priorTb.accounts.ESCROW_VAULT.normalBalanceMinor || grossMinor;
+      const sharePct = payload!.sellerSharePct!;
+      actor = actor || 'EscrowLink Arbiter';
+      const splitRes = buildSplitSettlementEntryAndBreakdown({
+        tx,
+        entryContext,
+        grossVaultMinor: vaultMinor,
+        sellerSharePct: sharePct,
+        settledBy: actor,
+        rationale: payload?.reason?.trim(),
+      });
+      newLedgerEntry = splitRes.entry;
+      auditAction = 'ARBITER_SPLIT_SETTLEMENT';
+      detail = splitRes.auditDetail;
+      resolvedStatus = sharePct === 0 ? 'REFUNDED' : 'RELEASED';
+      const baseDispute = ensureDisputeCase(tx, { openedAt: nowIso });
+      nextDispute = {
+        ...baseDispute,
+        resolvedAt: nowIso,
+        resolutionType: splitRes.resolutionType,
+        splitSettlement: splitRes.breakdown,
+      };
+      break;
     }
-    nextLedgerEntries = [...priorLedgerEntries, newLedgerEntry];
   }
 
-  const txTrialBalance = computeTrialBalance(nextLedgerEntries, tx.currency);
-  if (!txTrialBalance.isBalanced || txTrialBalance.deltaMinor !== 0) {
-    throw new LedgerInvariantError(
-      `Trial balance invariant violated on ${tx.reference}: Δ=${txTrialBalance.deltaMinor}.`
-    );
-  }
+  const nextLedgerEntries = appendVerifiedLedgerEntry(
+    tx,
+    priorLedgerEntries,
+    newLedgerEntry
+  );
 
   const nextEvent = appendChainedAuditEvent(tx, {
     timestamp: nowIso,
@@ -1305,7 +1986,7 @@ export function transitionEscrow(
 
   const updated: EscrowTransaction = {
     ...tx,
-    status: nextStatus,
+    status: resolvedStatus,
     ...(action === 'FUND'
       ? {
           slaHours,
@@ -1315,7 +1996,12 @@ export function transitionEscrow(
       : {}),
     ...(isSlaAutoRefund ? { expiredAutoRefundedAt: nowIso } : {}),
     disputeReason:
-      action === 'DISPUTE' ? (payload?.reason ?? '').trim() : tx.disputeReason,
+      action === 'DISPUTE'
+        ? (payload?.reason ?? '').trim()
+        : action === 'SPLIT_SETTLEMENT' || action === 'RESOLVE_SELLER'
+          ? undefined
+          : tx.disputeReason,
+    ...(nextDispute ? { dispute: nextDispute } : {}),
     pinAttempts: action === 'RELEASE' ? 0 : tx.pinAttempts,
     pinLocked: action === 'RELEASE' ? false : tx.pinLocked,
     pinLockedAt: action === 'RELEASE' ? undefined : tx.pinLockedAt,
@@ -1520,6 +2206,80 @@ export const SAMPLE_TRANSACTIONS: EscrowTransaction[] = [
     createdAt: '2026-03-10T08:00:00.000Z',
     disputeReason:
       '2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release.',
+    dispute: {
+      id: 'dsp_esc_demo_logi_03_1',
+      openedBy: 'buyer',
+      openedByName: 'Helios Energy Cameroun',
+      openedAt: '2026-03-12T11:30:00.000Z',
+      reason:
+        '2 of 12 inverter crates arrived with damaged outer seals at Kribi Port inspection; buyer requests verification before release.',
+      evidence: [
+        {
+          id: 'evd_esc_demo_logi_03_1',
+          submittedBy: 'buyer',
+          actorName: 'Helios Energy Cameroun',
+          type: 'inspection_report',
+          title: 'Kribi Port Customs Inspection Photos & Seal Log',
+          description:
+            'Photographic seal audit confirming outer pallet damage on crates #7 and #11 while 10 units remain factory sealed.',
+          fileName: 'kribi-port-inspection-cm409.pdf',
+          fileSizeBytes: 428190,
+          sha256Hash: computeDisputeEvidenceHash({
+            transactionId: 'esc_demo_logi_03',
+            submittedBy: 'buyer',
+            type: 'inspection_report',
+            title: 'Kribi Port Customs Inspection Photos & Seal Log',
+            description:
+              'Photographic seal audit confirming outer pallet damage on crates #7 and #11 while 10 units remain factory sealed.',
+            fileName: 'kribi-port-inspection-cm409.pdf',
+            fileSizeBytes: 428190,
+            submittedAt: '2026-03-12T11:32:00.000Z',
+          }),
+          submittedAt: '2026-03-12T11:32:00.000Z',
+        },
+        {
+          id: 'evd_esc_demo_logi_03_2',
+          submittedBy: 'seller',
+          actorName: 'Shenzhen VoltGrid Export Ltd.',
+          type: 'document',
+          title: 'Pre-Shipment SGS Packing Certificate & Bill of Lading',
+          description:
+            'Signed SGS pre-loading inspection and clean Bill of Lading verifying all 12 inverters passed QA before vessel departure.',
+          fileName: 'sgs-bol-cm409.pdf',
+          fileSizeBytes: 312450,
+          sha256Hash: computeDisputeEvidenceHash({
+            transactionId: 'esc_demo_logi_03',
+            submittedBy: 'seller',
+            type: 'document',
+            title: 'Pre-Shipment SGS Packing Certificate & Bill of Lading',
+            description:
+              'Signed SGS pre-loading inspection and clean Bill of Lading verifying all 12 inverters passed QA before vessel departure.',
+            fileName: 'sgs-bol-cm409.pdf',
+            fileSizeBytes: 312450,
+            submittedAt: '2026-03-12T14:10:00.000Z',
+          }),
+          submittedAt: '2026-03-12T14:10:00.000Z',
+        },
+      ],
+      messages: [
+        {
+          id: 'msg_esc_demo_logi_03_1',
+          senderRole: 'buyer',
+          senderName: 'Helios Energy Cameroun',
+          body: '10 units tested OK at port customs; 2 crates need partial replacement or 40% credit.',
+          sentAt: '2026-03-12T11:35:00.000Z',
+          evidenceId: 'evd_esc_demo_logi_03_1',
+        },
+        {
+          id: 'msg_esc_demo_logi_03_2',
+          senderRole: 'seller',
+          senderName: 'Shenzhen VoltGrid Export Ltd.',
+          body: 'SGS report confirms intact shipment at Shenzhen port; open to Arbiter 60/40 or 80/20 settlement after bench test.',
+          sentAt: '2026-03-12T14:15:00.000Z',
+          evidenceId: 'evd_esc_demo_logi_03_2',
+        },
+      ],
+    },
     events: buildSeedAuditChain('esc_demo_logi_03', [
       {
         id: 'evt_esc_demo_logi_03_1',

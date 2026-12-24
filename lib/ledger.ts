@@ -759,6 +759,7 @@ export function deriveCanonicalLedgerEntries(
     | 'netSellerAmount'
     | 'createdAt'
     | 'disputeReason'
+    | 'dispute'
     | 'events'
     | 'milestones'
   >
@@ -832,6 +833,28 @@ export function deriveCanonicalLedgerEntries(
       }
     }
 
+    return entries;
+  }
+
+  const split = tx.dispute?.splitSettlement;
+  if (split && split.grossVaultMinor > 0 && split.sellerSharePct > 0 && split.sellerSharePct < 100) {
+    entries.push(
+      postSplitSettlementEntry(
+        {
+          id: `je_${tx.id}_2`,
+          transactionId: tx.id,
+          reference: tx.reference,
+          currency: tx.currency,
+          timestamp: split.settledAt,
+        },
+        {
+          grossMinor: split.grossVaultMinor,
+          sellerNetMinor: split.sellerNetMinor,
+          feeMinor: split.feeMinor,
+          buyerRefundMinor: split.buyerRefundMinor,
+        }
+      )
+    );
     return entries;
   }
 
