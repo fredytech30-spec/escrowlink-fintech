@@ -16,7 +16,8 @@
   --color-released: #15803D;
   --color-released-soft: #F0FDF4;
 
-  --color-held: #D97706;
+  --color-held: #B45309;
+  --color-held-ink: #92400E;
   --color-held-soft: #FFFBEB;
 
   --color-dispute: #DC2626;
@@ -39,6 +40,37 @@
     background-color: var(--color-canvas);
     color: var(--color-ink);
     min-height: 100vh;
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-trust);
+  outline-offset: 2px;
+}
+
+@keyframes modal-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-modal-enter {
+  animation: modal-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
