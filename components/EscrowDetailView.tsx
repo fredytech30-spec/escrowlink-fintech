@@ -31,7 +31,10 @@ import {
   getActiveMilestone,
   getMilestoneProgress,
   isMilestoneEscrow,
+  type AddDisputeEvidenceInput,
+  type AddDisputeMessageInput,
   type EscrowAction,
+  type TransitionPayload,
 } from '@/lib/escrow-engine';
 import { fromMinorUnits } from '@/lib/ledger';
 import {
@@ -43,6 +46,7 @@ import {
   computeSellerTrustScore,
   type SellerTrustReport,
 } from '@/lib/trust-score';
+import { DisputeEvidencePanel } from '@/components/DisputeEvidencePanel';
 import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import type {
   ActorView,
@@ -59,7 +63,13 @@ type EscrowDetailViewProps = {
   actorView: ActorView;
   onTransition: (
     action: EscrowAction,
-    payload?: { pin?: string; reason?: string; milestoneId?: string }
+    payload?: TransitionPayload
+  ) => { ok: boolean; error?: string };
+  onAddDisputeEvidence: (
+    input: AddDisputeEvidenceInput
+  ) => { ok: boolean; error?: string };
+  onAddDisputeMessage: (
+    input: AddDisputeMessageInput
   ) => { ok: boolean; error?: string };
   onSimulateSla?: (hours?: number) => { ok: boolean; expiredCount: number };
   sellerTrustReport?: SellerTrustReport;
@@ -347,6 +357,8 @@ export function EscrowDetailView({
   transaction,
   actorView,
   onTransition,
+  onAddDisputeEvidence,
+  onAddDisputeMessage,
   onSimulateSla,
   sellerTrustReport,
   onBack,
@@ -402,8 +414,8 @@ export function EscrowDetailView({
 
   const executeTransition = (
     action: EscrowAction,
-    payload?: { pin?: string; reason?: string; milestoneId?: string }
-  ) => {
+    payload?: TransitionPayload
+  ): { ok: boolean; error?: string } => {
     setFeedback(null);
     const mergedPayload =
       isMilestone && activeMilestone && !payload?.milestoneId
@@ -415,7 +427,7 @@ export function EscrowDetailView({
         type: 'error',
         message: result.error || 'Transition failed.',
       });
-      return;
+      return result;
     }
 
     setFeedback({ type: 'success', message: t.successMsg });
@@ -424,6 +436,7 @@ export function EscrowDetailView({
       setDisputeReason('');
       setShowDisputeForm(false);
     }
+    return result;
   };
 
   const handleCopyHash = async (eventId: string, hash: string) => {
@@ -1034,6 +1047,18 @@ export function EscrowDetailView({
           </div>
         </div>
       </div>
+
+      {/* Interactive Dispute Evidence Dossier, Thread & Arbiter Split Slider */}
+      {(transaction.status === 'DISPUTED' || Boolean(transaction.dispute)) && (
+        <DisputeEvidencePanel
+          lang={lang}
+          transaction={transaction}
+          actorView={actorView}
+          onAddEvidence={onAddDisputeEvidence}
+          onAddMessage={onAddDisputeMessage}
+          onTransition={executeTransition}
+        />
+      )}
 
       {/* Staged Milestones Schedule */}
       {isMilestone && transaction.milestones && (

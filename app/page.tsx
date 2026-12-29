@@ -24,12 +24,17 @@ import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import { WalletLedgerView } from '@/components/WalletLedgerView';
 import {
   SAMPLE_TRANSACTIONS,
+  addDisputeEvidence,
+  addDisputeMessage,
   formatMoney,
   getMilestoneProgress,
   getRemainingVaultMinor,
   isMilestoneEscrow,
   transitionEscrow,
+  type AddDisputeEvidenceInput,
+  type AddDisputeMessageInput,
   type EscrowAction,
+  type TransitionPayload,
 } from '@/lib/escrow-engine';
 import { simulateSlaTimeAdvance } from '@/lib/expiry-engine';
 import { fromMinorUnits } from '@/lib/ledger';
@@ -241,7 +246,7 @@ export default function EscrowLinkApp() {
   function handleTransition(
     txId: string,
     action: EscrowAction,
-    payload?: { pin?: string; reason?: string; milestoneId?: string }
+    payload?: TransitionPayload
   ): { ok: boolean; error?: string } {
     const target = transactions.find((tx) => tx.id === txId);
     if (!target) {
@@ -261,6 +266,48 @@ export default function EscrowLinkApp() {
       return { ok: false, error: result.error };
     }
 
+    return { ok: true };
+  }
+
+  function handleAddDisputeEvidence(
+    txId: string,
+    input: AddDisputeEvidenceInput
+  ): { ok: boolean; error?: string } {
+    const target = transactions.find((tx) => tx.id === txId);
+    if (!target) {
+      return {
+        ok: false,
+        error: isFr ? 'Transaction introuvable.' : 'Transaction not found.',
+      };
+    }
+    const result = addDisputeEvidence(target, input);
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    setTransactions((prev) =>
+      prev.map((tx) => (tx.id === txId ? result.transaction : tx))
+    );
+    return { ok: true };
+  }
+
+  function handleAddDisputeMessage(
+    txId: string,
+    input: AddDisputeMessageInput
+  ): { ok: boolean; error?: string } {
+    const target = transactions.find((tx) => tx.id === txId);
+    if (!target) {
+      return {
+        ok: false,
+        error: isFr ? 'Transaction introuvable.' : 'Transaction not found.',
+      };
+    }
+    const result = addDisputeMessage(target, input);
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    setTransactions((prev) =>
+      prev.map((tx) => (tx.id === txId ? result.transaction : tx))
+    );
     return { ok: true };
   }
 
@@ -341,6 +388,12 @@ export default function EscrowLinkApp() {
             }
             onTransition={(action, payload) =>
               handleTransition(selectedTransaction.id, action, payload)
+            }
+            onAddDisputeEvidence={(input) =>
+              handleAddDisputeEvidence(selectedTransaction.id, input)
+            }
+            onAddDisputeMessage={(input) =>
+              handleAddDisputeMessage(selectedTransaction.id, input)
             }
             onSimulateSla={(hours) =>
               handleSimulateSlaExpiry(selectedTransaction.id, hours)
