@@ -39,6 +39,11 @@ import {
   isSlaRefundEligible,
 } from '@/lib/expiry-engine';
 import { MAX_PIN_ATTEMPTS } from '@/lib/idempotency';
+import {
+  computeSellerTrustScore,
+  type SellerTrustReport,
+} from '@/lib/trust-score';
+import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import type {
   ActorView,
   EscrowStatus,
@@ -57,6 +62,7 @@ type EscrowDetailViewProps = {
     payload?: { pin?: string; reason?: string; milestoneId?: string }
   ) => { ok: boolean; error?: string };
   onSimulateSla?: (hours?: number) => { ok: boolean; expiredCount: number };
+  sellerTrustReport?: SellerTrustReport;
   onBack: () => void;
 };
 
@@ -342,6 +348,7 @@ export function EscrowDetailView({
   actorView,
   onTransition,
   onSimulateSla,
+  sellerTrustReport,
   onBack,
 }: EscrowDetailViewProps) {
   const t = COPY[lang];
@@ -379,6 +386,8 @@ export function EscrowDetailView({
   );
   const slaEvaluation = evaluateTransactionSla(transaction);
   const slaEligible = isSlaRefundEligible(transaction);
+  const trustReport =
+    sellerTrustReport ?? computeSellerTrustScore(transaction.sellerName, [transaction]);
 
   const handleSimulateSla = () => {
     if (!onSimulateSla) return;
@@ -480,6 +489,7 @@ export function EscrowDetailView({
                 <span className="text-slate-500">{t.seller}:</span>
                 {transaction.sellerName}
               </span>
+              <SellerTrustBadge lang={lang} report={trustReport} interactive />
             </div>
           </div>
 

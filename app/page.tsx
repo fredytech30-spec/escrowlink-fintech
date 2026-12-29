@@ -20,6 +20,7 @@ import {
 import { Navbar } from '@/components/Navbar';
 import { CreateEscrowModal } from '@/components/CreateEscrowModal';
 import { EscrowDetailView } from '@/components/EscrowDetailView';
+import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import { WalletLedgerView } from '@/components/WalletLedgerView';
 import {
   SAMPLE_TRANSACTIONS,
@@ -32,6 +33,11 @@ import {
 } from '@/lib/escrow-engine';
 import { simulateSlaTimeAdvance } from '@/lib/expiry-engine';
 import { fromMinorUnits } from '@/lib/ledger';
+import {
+  computeAllSellerTrustScores,
+  computeSellerTrustScore,
+  normalizeSellerName,
+} from '@/lib/trust-score';
 import type {
   ActorView,
   Currency,
@@ -150,6 +156,11 @@ export default function EscrowLinkApp() {
   const selectedTransaction = useMemo(
     () => transactions.find((tx) => tx.id === selectedId) ?? null,
     [transactions, selectedId]
+  );
+
+  const sellerTrustScores = useMemo(
+    () => computeAllSellerTrustScores(transactions),
+    [transactions]
   );
 
   // KPI computations
@@ -323,6 +334,11 @@ export default function EscrowLinkApp() {
             lang={lang}
             transaction={selectedTransaction}
             actorView={actorView}
+            sellerTrustReport={
+              sellerTrustScores.get(
+                normalizeSellerName(selectedTransaction.sellerName)
+              ) ?? computeSellerTrustScore(selectedTransaction.sellerName, transactions)
+            }
             onTransition={(action, payload) =>
               handleTransition(selectedTransaction.id, action, payload)
             }
@@ -586,6 +602,9 @@ export default function EscrowLinkApp() {
                       tx.paymentRail === 'card_stripe'
                         ? CreditCard
                         : Smartphone;
+                    const sellerReport =
+                      sellerTrustScores.get(normalizeSellerName(tx.sellerName)) ??
+                      computeSellerTrustScore(tx.sellerName, transactions);
                     return (
                       <button
                         key={tx.id}
@@ -630,6 +649,11 @@ export default function EscrowLinkApp() {
                             <span className="font-medium text-[#334155]">
                               {tx.sellerName}
                             </span>
+                            <SellerTrustBadge
+                              lang={lang}
+                              report={sellerReport}
+                              variant="compact"
+                            />
                             <span className="text-[#CBD5E1]">·</span>
                             <span>{tx.category}</span>
                           </div>
