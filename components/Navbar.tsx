@@ -1,23 +1,26 @@
 'use client';
 
 import {
+  FileText,
   Plus,
   Scale,
   ShieldCheck,
   ShoppingBag,
   Store,
   Wallet,
-  FileText,
+  Webhook,
 } from 'lucide-react';
 import type { ActorView, Lang } from '@/lib/types';
+
+export type NavTab = 'escrows' | 'wallet' | 'webhooks';
 
 type NavbarProps = {
   lang: Lang;
   onLangChange: (l: Lang) => void;
   actorView: ActorView;
   onActorViewChange: (v: ActorView) => void;
-  activeTab: 'escrows' | 'wallet';
-  onTabChange: (t: 'escrows' | 'wallet') => void;
+  activeTab: NavTab;
+  onTabChange: (t: NavTab) => void;
   onOpenCreate: () => void;
 };
 
@@ -44,7 +47,7 @@ export function Navbar({
   const isFr = lang === 'fr';
 
   return (
-    <header className="sticky top-0 z-40 border-b border-[#E2E8F0] bg-white/95 backdrop-blur-sm">
+    <header className="sticky top-0 z-40 border-b border-border-hairline bg-surface/95 backdrop-blur-sm">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="flex min-h-16 flex-wrap items-center justify-between gap-3 py-2.5">
           {/* Brand + Primary Navigation */}
@@ -52,16 +55,16 @@ export function Navbar({
             <button
               type="button"
               onClick={() => onTabChange('escrows')}
-              className="group flex items-center gap-2.5 text-left focus:outline-none"
+              className="group flex items-center gap-2.5 text-left"
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0F766E] text-white shadow-xs transition-colors group-hover:bg-[#115E59]">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-trust text-surface shadow-xs transition-colors duration-150 group-hover:bg-trust-hover motion-reduce:transition-none">
                 <ShieldCheck className="h-4.5 w-4.5" strokeWidth={2.2} />
               </span>
               <span className="flex items-baseline gap-1.5">
-                <span className="text-[17px] font-semibold tracking-tight text-[#0B1220]">
+                <span className="text-[17px] font-semibold tracking-tight text-ink">
                   EscrowLink
                 </span>
-                <span className="hidden rounded border border-[#E2E8F0] bg-[#F8FAFC] px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wider text-[#64748B] uppercase sm:inline-block">
+                <span className="hidden rounded border border-border-hairline bg-canvas px-1.5 py-0.5 font-mono text-xs font-medium tracking-wider text-ink-muted uppercase sm:inline-block">
                   Vault
                 </span>
               </span>
@@ -73,27 +76,42 @@ export function Navbar({
             >
               <button
                 type="button"
+                aria-current={activeTab === 'escrows' ? 'page' : undefined}
                 onClick={() => onTabChange('escrows')}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors duration-150 motion-reduce:transition-none ${
                   activeTab === 'escrows'
-                    ? 'bg-[#F1F5F9] text-[#0B1220]'
-                    : 'text-[#64748B] hover:bg-[#F8FAFC] hover:text-[#0B1220]'
+                    ? 'bg-canvas text-ink ring-1 ring-border-hairline'
+                    : 'text-ink-muted hover:bg-canvas hover:text-ink'
                 }`}
               >
-                <FileText className="h-4 w-4" />
-                <span>{isFr ? 'Escrows' : 'Escrows'}</span>
+                <FileText className="h-4 w-4" aria-hidden="true" />
+                <span>Escrows</span>
               </button>
               <button
                 type="button"
+                aria-current={activeTab === 'wallet' ? 'page' : undefined}
                 onClick={() => onTabChange('wallet')}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors duration-150 motion-reduce:transition-none ${
                   activeTab === 'wallet'
-                    ? 'bg-[#F1F5F9] text-[#0B1220]'
-                    : 'text-[#64748B] hover:bg-[#F8FAFC] hover:text-[#0B1220]'
+                    ? 'bg-canvas text-ink ring-1 ring-border-hairline'
+                    : 'text-ink-muted hover:bg-canvas hover:text-ink'
                 }`}
               >
-                <Wallet className="h-4 w-4" />
+                <Wallet className="h-4 w-4" aria-hidden="true" />
                 <span>{isFr ? 'Portefeuille' : 'Wallet'}</span>
+              </button>
+              <button
+                type="button"
+                aria-current={activeTab === 'webhooks' ? 'page' : undefined}
+                onClick={() => onTabChange('webhooks')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                  activeTab === 'webhooks'
+                    ? 'bg-canvas text-ink ring-1 ring-border-hairline'
+                    : 'text-ink-muted hover:bg-canvas hover:text-ink'
+                }`}
+              >
+                <Webhook className="h-4 w-4" aria-hidden="true" />
+                <span>Webhooks</span>
               </button>
             </nav>
           </div>
@@ -104,7 +122,7 @@ export function Navbar({
             <div
               role="group"
               aria-label={isFr ? 'Vue acteur' : 'Actor role view'}
-              className="flex items-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5"
+              className="flex items-center rounded-lg border border-border-hairline bg-canvas p-0.5"
             >
               {ROLE_OPTIONS.map((role) => {
                 const Icon = role.icon;
@@ -113,20 +131,22 @@ export function Navbar({
                   <button
                     key={role.value}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => onActorViewChange(role.value)}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none ${
                       active
-                        ? 'bg-white text-[#0B1220] shadow-xs ring-1 ring-[#E2E8F0]'
-                        : 'text-[#64748B] hover:text-[#0B1220]'
+                        ? 'bg-surface text-ink shadow-xs ring-1 ring-border-hairline'
+                        : 'text-ink-muted hover:text-ink'
                     }`}
                   >
                     <Icon
+                      aria-hidden="true"
                       className={`h-3.5 w-3.5 ${
                         active
                           ? role.value === 'arbiter'
-                            ? 'text-[#DC2626]'
-                            : 'text-[#0F766E]'
-                          : 'text-[#94A3B8]'
+                            ? 'text-dispute'
+                            : 'text-trust'
+                          : 'text-ink-subtle'
                       }`}
                     />
                     <span>{isFr ? role.labelFr : role.labelEn}</span>
@@ -139,26 +159,28 @@ export function Navbar({
             <div
               role="group"
               aria-label={isFr ? 'Langue' : 'Language'}
-              className="flex items-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 text-xs font-medium"
+              className="flex items-center rounded-lg border border-border-hairline bg-canvas p-0.5 text-xs font-medium"
             >
               <button
                 type="button"
+                aria-pressed={lang === 'fr'}
                 onClick={() => onLangChange('fr')}
-                className={`rounded-md px-2 py-1 transition-colors ${
+                className={`rounded-md px-2 py-1 transition-colors duration-150 motion-reduce:transition-none ${
                   lang === 'fr'
-                    ? 'bg-white text-[#0B1220] shadow-xs ring-1 ring-[#E2E8F0]'
-                    : 'text-[#64748B] hover:text-[#0B1220]'
+                    ? 'bg-surface text-ink shadow-xs ring-1 ring-border-hairline'
+                    : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 FR
               </button>
               <button
                 type="button"
+                aria-pressed={lang === 'en'}
                 onClick={() => onLangChange('en')}
-                className={`rounded-md px-2 py-1 transition-colors ${
+                className={`rounded-md px-2 py-1 transition-colors duration-150 motion-reduce:transition-none ${
                   lang === 'en'
-                    ? 'bg-white text-[#0B1220] shadow-xs ring-1 ring-[#E2E8F0]'
-                    : 'text-[#64748B] hover:text-[#0B1220]'
+                    ? 'bg-surface text-ink shadow-xs ring-1 ring-border-hairline'
+                    : 'text-ink-muted hover:text-ink'
                 }`}
               >
                 EN
@@ -169,9 +191,9 @@ export function Navbar({
             <button
               type="button"
               onClick={onOpenCreate}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#115E59] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/30"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-trust px-3.5 py-2 text-xs font-semibold text-surface shadow-xs transition-colors duration-150 hover:bg-trust-hover motion-reduce:transition-none"
             >
-              <Plus className="h-4 w-4" strokeWidth={2.4} />
+              <Plus className="h-4 w-4" strokeWidth={2.4} aria-hidden="true" />
               <span>{isFr ? 'Nouvel Escrow' : 'New Escrow'}</span>
             </button>
           </div>

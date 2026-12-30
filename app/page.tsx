@@ -17,11 +17,12 @@ import {
   Smartphone,
   Wallet,
 } from 'lucide-react';
-import { Navbar } from '@/components/Navbar';
+import { Navbar, type NavTab } from '@/components/Navbar';
 import { CreateEscrowModal } from '@/components/CreateEscrowModal';
 import { EscrowDetailView } from '@/components/EscrowDetailView';
 import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import { WalletLedgerView } from '@/components/WalletLedgerView';
+import { WebhookSimulatorPanel } from '@/components/WebhookSimulatorPanel';
 import {
   SAMPLE_TRANSACTIONS,
   addDisputeEvidence,
@@ -122,7 +123,7 @@ function isCompletedStatus(status: EscrowStatus): boolean {
 export default function EscrowLinkApp() {
   const [lang, setLang] = useState<Lang>('fr');
   const [actorView, setActorView] = useState<ActorView>('buyer');
-  const [activeTab, setActiveTab] = useState<'escrows' | 'wallet'>('escrows');
+  const [activeTab, setActiveTab] = useState<NavTab>('escrows');
   const [walletCurrency, setWalletCurrency] = useState<Currency>('XAF');
   const [tvlCurrency, setTvlCurrency] = useState<Currency>('XAF');
   const [transactions, setTransactions] =
@@ -219,9 +220,9 @@ export default function EscrowLinkApp() {
     });
   }, [transactions, filter, searchQuery]);
 
-  function handleTabChange(tab: 'escrows' | 'wallet') {
+  function handleTabChange(tab: NavTab) {
     setActiveTab(tab);
-    if (tab === 'wallet') {
+    if (tab !== 'escrows') {
       setSelectedId(null);
     }
   }
@@ -366,6 +367,8 @@ export default function EscrowLinkApp() {
             currency={walletCurrency}
             onCurrencyChange={setWalletCurrency}
           />
+        ) : activeTab === 'webhooks' ? (
+          <WebhookSimulatorPanel lang={lang} transactions={transactions} />
         ) : selectedTransaction ? (
           <EscrowDetailView
             lang={lang}
