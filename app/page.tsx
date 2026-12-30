@@ -157,19 +157,38 @@ function EscrowLinkWorkspace({
 
   const isFr = lang === 'fr';
 
-  // Hydrate from localStorage
+  // Hydrate from localStorage and resolve ?escrow=<id|reference> deep-links
   useEffect(() => {
+    let loadedTransactions = SAMPLE_TRANSACTIONS;
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as unknown;
         if (Array.isArray(parsed) && parsed.length > 0) {
-          setTransactions(parsed as EscrowTransaction[]);
+          loadedTransactions = parsed as EscrowTransaction[];
+          setTransactions(loadedTransactions);
         }
       }
     } catch {
       // Fallback cleanly to SAMPLE_TRANSACTIONS
     } finally {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const escrowParam = params.get('escrow')?.trim();
+        if (escrowParam) {
+          const normalized = escrowParam.toUpperCase();
+          const matched = loadedTransactions.find(
+            (tx) =>
+              tx.id === escrowParam || tx.reference.toUpperCase() === normalized
+          );
+          if (matched) {
+            setSelectedId(matched.id);
+            setActiveTab('escrows');
+          }
+        }
+      } catch {
+        // Ignore malformed URL query parameters
+      }
       setHydrated(true);
     }
   }, []);

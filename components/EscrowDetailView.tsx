@@ -13,6 +13,7 @@ import {
   KeyRound,
   Lock,
   Printer,
+  QrCode,
   Scale,
   ShieldAlert,
   ShieldCheck,
@@ -45,6 +46,7 @@ import {
 } from '@/lib/trust-score';
 import { DisputeEvidencePanel } from '@/components/DisputeEvidencePanel';
 import { EscrowTimeline } from '@/components/EscrowTimeline';
+import { PaymentLinkSheet } from '@/components/PaymentLinkSheet';
 import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import type {
   ActorView,
@@ -123,6 +125,7 @@ const STATUS_META: Record<
 const COPY = {
   fr: {
     back: 'Retour au registre',
+    shareLink: 'Lien & QR Code',
     print: 'Imprimer / Reçu',
     buyer: 'Acheteur',
     seller: 'Vendeur',
@@ -203,6 +206,7 @@ const COPY = {
   },
   en: {
     back: 'Back to Ledger',
+    shareLink: 'Payment Link & QR',
     print: 'Print / Receipt',
     buyer: 'Buyer',
     seller: 'Seller',
@@ -315,6 +319,7 @@ export function EscrowDetailView({
     message: string;
   } | null>(null);
   const [copiedHashId, setCopiedHashId] = useState<string | null>(null);
+  const [isPaymentLinkOpen, setIsPaymentLinkOpen] = useState(false);
 
   const statusMeta = STATUS_META[transaction.status];
   const RailIcon = transaction.paymentRail === 'card_stripe' ? CreditCard : Smartphone;
@@ -413,14 +418,25 @@ export function EscrowDetailView({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => window.print()}
-          className="print:hidden inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-semibold text-[#0B1220] transition-colors hover:bg-[#F8FAFC]"
-        >
-          <Printer className="h-3.5 w-3.5 text-slate-600" />
-          {t.print}
-        </button>
+        <div className="print:hidden flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setIsPaymentLinkOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-trust/30 bg-trust-soft px-3 py-1.5 text-xs font-semibold text-trust transition-colors duration-150 hover:border-trust hover:bg-trust hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust motion-reduce:transition-none"
+          >
+            <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+            {t.shareLink}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border-hairline bg-surface px-3 py-1.5 text-xs font-semibold text-ink transition-colors duration-150 hover:bg-canvas focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust motion-reduce:transition-none"
+          >
+            <Printer className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+            {t.print}
+          </button>
+        </div>
       </div>
 
       {/* Main Contract Header + Stepper */}
@@ -1003,6 +1019,14 @@ export function EscrowDetailView({
           </table>
         </div>
       </div>
+
+      {isPaymentLinkOpen && (
+        <PaymentLinkSheet
+          lang={lang}
+          transaction={transaction}
+          onClose={() => setIsPaymentLinkOpen(false)}
+        />
+      )}
     </div>
   );
 }
