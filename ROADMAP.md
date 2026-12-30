@@ -16,7 +16,7 @@
 - [x] [P3-Dispute] Créer le panneau interactif `DisputeEvidencePanel` (preuves, suivi, fil messages, curseur partage arbitre) — `components/DisputeEvidencePanel.tsx`, `components/EscrowDetailView.tsx`
 - [x] [P3-Trust] Créer le calculateur `Seller Trust Score (0–100)` + badge KYC/KYB réutilisable — `lib/trust-score.ts`, `components/SellerTrustBadge.tsx`, `app/page.tsx`
 - [x] [P4-UX] Créer le système de Toasts flottants (`aria-live="polite"`) et des Skeletons d'hydratation zéro-CLS — `components/ToastProvider.tsx`, `app/page.tsx`
-- [ ] [P4-UX] Refondre le stepper en `EscrowTimeline` animée avec jalons, compte à rebours SLA et bouton *Simuler +72h* — `components/EscrowTimeline.tsx`, `components/EscrowDetailView.tsx`
+- [x] [P4-UX] Refondre le stepper en `EscrowTimeline` animée avec jalons, compte à rebours SLA et bouton *Simuler +72h* — `components/EscrowTimeline.tsx`, `components/EscrowDetailView.tsx`
 - [ ] [P4-UX] Créer `PaymentLinkSheet` avec QR Code SVG généré sans dépendance, lien court et partage WhatsApp FR/EN — `components/PaymentLinkSheet.tsx`, `components/EscrowDetailView.tsx`
 - [x] [P4-UX] Intégrer `FxPreviewCard` (Wise-style) dans `CreateEscrowModal.tsx` et conversion TVL consolidée sur les KPIs — `components/FxPreviewCard.tsx`, `components/CreateEscrowModal.tsx`, `app/page.tsx`
 - [x] [P4-UX] Ajouter le panneau développeur `WebhookSimulatorPanel` (payload signé, test vérification HMAC, retry backoff) — `components/WebhookSimulatorPanel.tsx`, `components/Navbar.tsx`, `app/page.tsx`

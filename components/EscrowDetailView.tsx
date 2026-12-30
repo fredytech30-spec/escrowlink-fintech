@@ -7,7 +7,6 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  Clock,
   Copy,
   CreditCard,
   EyeOff,
@@ -27,33 +26,31 @@ import {
   verifyAuditChain,
 } from '@/lib/crypto';
 import {
+  DEFAULT_SLA_HOURS,
   formatMoney,
   getActiveMilestone,
   getMilestoneProgress,
   isMilestoneEscrow,
+  normalizeSlaHours,
   type AddDisputeEvidenceInput,
   type AddDisputeMessageInput,
   type EscrowAction,
   type TransitionPayload,
 } from '@/lib/escrow-engine';
 import { fromMinorUnits } from '@/lib/ledger';
-import {
-  evaluateTransactionSla,
-  isSlaRefundEligible,
-} from '@/lib/expiry-engine';
 import { MAX_PIN_ATTEMPTS } from '@/lib/idempotency';
 import {
   computeSellerTrustScore,
   type SellerTrustReport,
 } from '@/lib/trust-score';
 import { DisputeEvidencePanel } from '@/components/DisputeEvidencePanel';
+import { EscrowTimeline } from '@/components/EscrowTimeline';
 import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import type {
   ActorView,
   EscrowStatus,
   EscrowTransaction,
   Lang,
-  MilestoneStatus,
   PaymentRail,
 } from '@/lib/types';
 
@@ -89,17 +86,17 @@ const STATUS_META: Record<
   CREATED: {
     fr: 'Créé · En attente de dépôt',
     en: 'Created · Awaiting Deposit',
-    badgeClass: 'border-slate-300 bg-slate-100 text-slate-700',
+    badgeClass: 'border-border-strong bg-canvas text-ink-muted',
   },
   FUNDED: {
     fr: 'Fonds bloqués en séquestre',
     en: 'Funds Locked in Escrow',
-    badgeClass: 'border-[#D97706]/30 bg-[#D97706]/10 text-[#D97706]',
+    badgeClass: 'border-held/35 bg-held-soft text-held-ink',
   },
   SHIPPED: {
     fr: 'Livré · En attente du PIN',
     en: 'Delivered · Awaiting PIN',
-    badgeClass: 'border-[#0F766E]/30 bg-[#0F766E]/10 text-[#0F766E]',
+    badgeClass: 'border-trust/30 bg-trust-soft text-trust',
   },
   PARTIALLY_RELEASED: {
     fr: 'Libéré partiel · Jalon suivant actif',
@@ -109,17 +106,17 @@ const STATUS_META: Record<
   RELEASED: {
     fr: 'Fonds libérés au vendeur',
     en: 'Funds Released to Seller',
-    badgeClass: 'border-[#15803D]/30 bg-[#15803D]/10 text-[#15803D]',
+    badgeClass: 'border-released/30 bg-released-soft text-released',
   },
   DISPUTED: {
     fr: 'Litige ouvert · Fonds gelés',
     en: 'Disputed · Settlement Frozen',
-    badgeClass: 'border-[#DC2626]/30 bg-[#DC2626]/10 text-[#DC2626]',
+    badgeClass: 'border-dispute/30 bg-dispute-soft text-dispute',
   },
   REFUNDED: {
     fr: 'Remboursé à l’acheteur',
     en: 'Refunded to Buyer',
-    badgeClass: 'border-slate-300 bg-slate-100 text-slate-700',
+    badgeClass: 'border-border-strong bg-canvas text-ink-muted',
   },
 };
 
@@ -286,60 +283,6 @@ const COPY = {
   },
 } as const;
 
-function getStepIndex(status: EscrowStatus): number {
-  switch (status) {
-    case 'CREATED':
-      return 0;
-    case 'FUNDED':
-    case 'PARTIALLY_RELEASED':
-      return 1;
-    case 'SHIPPED':
-      return 2;
-    case 'RELEASED':
-      return 3;
-    case 'DISPUTED':
-      return 2;
-    case 'REFUNDED':
-      return 1;
-  }
-}
-
-const MILESTONE_STATUS_LABEL: Record<
-  MilestoneStatus,
-  { fr: string; en: string; className: string }
-> = {
-  PENDING: {
-    fr: 'Planifié',
-    en: 'Scheduled',
-    className: 'border-border-hairline bg-canvas text-ink-muted',
-  },
-  FUNDED: {
-    fr: 'Cantonné',
-    en: 'Funded',
-    className: 'border-held/30 bg-held-soft text-amber-800',
-  },
-  SHIPPED: {
-    fr: 'Livré · PIN requis',
-    en: 'Delivered · PIN',
-    className: 'border-trust/30 bg-trust-soft text-trust',
-  },
-  RELEASED: {
-    fr: 'Libéré',
-    en: 'Released',
-    className: 'border-released/30 bg-released-soft text-released',
-  },
-  DISPUTED: {
-    fr: 'Litige',
-    en: 'Disputed',
-    className: 'border-dispute/30 bg-dispute-soft text-dispute',
-  },
-  REFUNDED: {
-    fr: 'Remboursé',
-    en: 'Refunded',
-    className: 'border-border-hairline bg-canvas text-ink-muted',
-  },
-};
-
 function formatTimestamp(iso: string, lang: Lang): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -374,7 +317,6 @@ export function EscrowDetailView({
   const [copiedHashId, setCopiedHashId] = useState<string | null>(null);
 
   const statusMeta = STATUS_META[transaction.status];
-  const currentStep = getStepIndex(transaction.status);
   const RailIcon = transaction.paymentRail === 'card_stripe' ? CreditCard : Smartphone;
   const chainStatus = verifyAuditChain(transaction.id, transaction.events);
   const isMilestone = isMilestoneEscrow(transaction);
@@ -396,15 +338,14 @@ export function EscrowDetailView({
     milestoneProgress.remainingGrossMinor,
     transaction.currency
   );
-  const slaEvaluation = evaluateTransactionSla(transaction);
-  const slaEligible = isSlaRefundEligible(transaction);
+  const slaHours = normalizeSlaHours(transaction.slaHours ?? DEFAULT_SLA_HOURS);
   const trustReport =
     sellerTrustReport ?? computeSellerTrustScore(transaction.sellerName, [transaction]);
 
   const handleSimulateSla = () => {
     if (!onSimulateSla) return;
     setFeedback(null);
-    const res = onSimulateSla(slaEvaluation.slaHours);
+    const res = onSimulateSla(slaHours);
     if (res.ok && res.expiredCount > 0) {
       setFeedback({ type: 'success', message: t.slaSimSuccess });
     } else {
@@ -507,175 +448,77 @@ export function EscrowDetailView({
           </div>
 
           <div className="flex flex-col items-start lg:items-end">
-            <span className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
+            <span className="text-xs font-semibold tracking-wide text-ink-subtle uppercase">
               {t.gross}
             </span>
-            <span className="mt-0.5 text-2xl font-bold tracking-tight text-[#0B1220] tabular-nums">
+            <span className="mt-0.5 text-2xl font-bold tracking-tight text-ink tabular-nums">
               {formatMoney(transaction.amount, transaction.currency)}
             </span>
-            <span className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
-              <RailIcon className="h-3 w-3 text-[#0F766E]" />
+            <span className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-border-hairline bg-canvas px-2.5 py-0.5 text-xs font-medium text-ink-muted">
+              <RailIcon className="h-3 w-3 text-trust" />
               {RAIL_LABELS[transaction.paymentRail][lang]}
             </span>
           </div>
         </div>
 
-        {/* Status Stepper */}
-        <div className="pt-5">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {t.steps.map((stepLabel, idx) => {
-              const isDisputedStep =
-                transaction.status === 'DISPUTED' && idx === 2;
-              const isRefunded = transaction.status === 'REFUNDED';
-              const isCompleted =
-                !isRefunded &&
-                (transaction.status === 'RELEASED' || idx < currentStep);
-              const isActive =
-                !isRefunded &&
-                transaction.status !== 'RELEASED' &&
-                idx === currentStep;
-
-              return (
-                <div
-                  key={stepLabel}
-                  className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 ${
-                    isDisputedStep
-                      ? 'border-[#DC2626]/40 bg-[#DC2626]/5'
-                      : isCompleted
-                        ? 'border-[#15803D]/30 bg-[#15803D]/5'
-                        : isActive
-                          ? 'border-[#0F766E]/40 bg-[#0F766E]/5'
-                          : 'border-[#E2E8F0] bg-[#F8FAFC]'
-                  }`}
-                >
-                  <div
-                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold tabular-nums ${
-                      isDisputedStep
-                        ? 'bg-[#DC2626] text-white'
-                        : isCompleted
-                          ? 'bg-[#15803D] text-white'
-                          : isActive
-                            ? 'bg-[#0F766E] text-white'
-                            : 'border border-[#E2E8F0] bg-white text-slate-500'
-                    }`}
-                  >
-                    {isDisputedStep ? (
-                      <AlertTriangle className="h-3.5 w-3.5" />
-                    ) : isCompleted ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      idx + 1
-                    )}
-                  </div>
-                  <span
-                    className={`text-xs font-semibold ${
-                      isDisputedStep
-                        ? 'text-[#DC2626]'
-                        : isCompleted
-                          ? 'text-[#15803D]'
-                          : isActive
-                            ? 'text-[#0F766E]'
-                            : 'text-slate-500'
-                    }`}
-                  >
-                    {stepLabel}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-          {transaction.status === 'DISPUTED' && transaction.disputeReason && (
-            <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/5 p-3.5 text-xs text-[#DC2626]">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                <p className="font-semibold">{t.arbiterReasonLabel}</p>
-                <p className="mt-0.5 text-[#0B1220]">{transaction.disputeReason}</p>
-              </div>
-            </div>
-          )}
-        </div>
+        {/* Animated Escrow Timeline, Milestones & Live SLA Watchdog */}
+        <EscrowTimeline
+          lang={lang}
+          transaction={transaction}
+          onSimulateSla={onSimulateSla ? handleSimulateSla : undefined}
+        />
       </div>
 
       {/* Middle Grid: Amount Breakdown + Role-Aware Action Panel */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Financial Breakdown */}
-        <div className="rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-5 lg:col-span-5">
-          <h2 className="text-sm font-semibold text-[#0B1220]">
+        <div className="rounded-xl border border-border-hairline bg-surface p-5 lg:col-span-5">
+          <h2 className="text-sm font-semibold text-ink">
             {t.breakdownTitle}
           </h2>
           <div className="mt-4 space-y-3 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-slate-600">{t.gross}</span>
-              <span className="font-semibold text-[#0B1220] tabular-nums">
+              <span className="text-ink-muted">{t.gross}</span>
+              <span className="font-semibold text-ink tabular-nums">
                 {formatMoney(transaction.amount, transaction.currency)}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-600">{t.fee}</span>
-              <span className="font-semibold text-[#D97706] tabular-nums">
+              <span className="text-ink-muted">{t.fee}</span>
+              <span className="font-semibold text-held-ink tabular-nums">
                 -{formatMoney(transaction.feeAmount, transaction.currency)}
               </span>
             </div>
-            <div className="border-t border-[#E2E8F0] pt-3">
+            <div className="border-t border-border-hairline pt-3">
               <div className="flex items-center justify-between text-sm">
-                <span className="font-semibold text-[#0B1220]">{t.net}</span>
-                <span className="font-bold text-[#15803D] tabular-nums">
+                <span className="font-semibold text-ink">{t.net}</span>
+                <span className="font-bold text-released tabular-nums">
                   {formatMoney(transaction.netSellerAmount, transaction.currency)}
                 </span>
               </div>
             </div>
-            <div className="flex items-center justify-between border-t border-[#E2E8F0] pt-3">
-              <span className="text-slate-600">{t.rail}</span>
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-semibold text-[#0B1220]">
-                <RailIcon className="h-3.5 w-3.5 text-[#0F766E]" />
+            <div className="flex items-center justify-between border-t border-border-hairline pt-3">
+              <span className="text-ink-muted">{t.rail}</span>
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-border-hairline bg-canvas px-2 py-0.5 font-semibold text-ink">
+                <RailIcon className="h-3.5 w-3.5 text-trust" />
                 {RAIL_LABELS[transaction.paymentRail][lang]}
               </span>
             </div>
           </div>
 
-          <div className="mt-4 flex items-start gap-2 rounded-lg border border-[#0F766E]/20 bg-[#0F766E]/5 p-3 text-[11px] text-[#0F766E]">
+          <div className="mt-4 flex items-start gap-2 rounded-lg border border-trust/20 bg-trust-soft p-3 text-xs text-trust">
             <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>{t.vaultNote}</span>
-          </div>
-
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border-hairline bg-canvas p-3 text-xs">
-            <div className="flex items-center gap-2">
-              <Clock
-                className={`h-4 w-4 shrink-0 ${
-                  slaEvaluation.state === 'EXPIRED'
-                    ? 'text-dispute'
-                    : slaEvaluation.state === 'WARNING' || slaEligible
-                      ? 'text-amber-800'
-                      : 'text-trust'
-                }`}
-              />
-              <div>
-                <p className="font-semibold text-ink">{t.slaTitle}</p>
-                <p className="text-xs text-ink-muted tabular-nums">
-                  {slaEvaluation.remainingLabel[lang]}
-                </p>
-              </div>
-            </div>
-            {slaEligible && onSimulateSla && (
-              <button
-                type="button"
-                onClick={handleSimulateSla}
-                className="print:hidden rounded-md border border-held/40 bg-held-soft px-2.5 py-1 text-xs font-semibold text-amber-900 transition-colors duration-150 hover:bg-held/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-trust"
-              >
-                {t.slaSimBtn}
-              </button>
-            )}
           </div>
         </div>
 
         {/* Role-Aware Action Panel */}
-        <div className="print:hidden rounded-xl border border-[#E2E8F0] bg-[#FFFFFF] p-5 lg:col-span-7">
-          <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
-            <h2 className="text-sm font-semibold text-[#0B1220]">
+        <div className="print:hidden rounded-xl border border-border-hairline bg-surface p-5 lg:col-span-7">
+          <div className="flex items-center justify-between border-b border-border-hairline pb-3">
+            <h2 className="text-sm font-semibold text-ink">
               {t.actorPanelTitle}
             </h2>
-            <span className="rounded-full border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B1220]">
+            <span className="rounded-full border border-border-hairline bg-canvas px-2.5 py-0.5 text-xs font-semibold text-ink">
               {t.roleLabels[actorView]}
             </span>
           </div>
@@ -703,8 +546,8 @@ export function EscrowDetailView({
                 {(transaction.status === 'FUNDED' ||
                   transaction.status === 'PARTIALLY_RELEASED') && (
                   <div className="space-y-4">
-                    <div className="flex items-start gap-2.5 rounded-lg border border-[#D97706]/30 bg-[#D97706]/5 p-3.5 text-xs text-[#0B1220]">
-                      <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+                    <div className="flex items-start gap-2.5 rounded-lg border border-held/35 bg-held-soft p-3.5 text-xs text-ink">
+                      <Lock className="mt-0.5 h-4 w-4 shrink-0 text-held-ink" />
                       <p>
                         {isMilestone && activeMilestone
                           ? `${t.waitingShip} (${lang === 'fr' ? 'Jalon' : 'Milestone'} ${activeMilestone.index}/${milestoneProgress.totalCount}: ${activeMilestone.title} · ${activeMilestone.percentage}%)`
@@ -948,7 +791,7 @@ export function EscrowDetailView({
                         <p className="text-xs font-semibold text-[#0B1220]">
                           {t.sellerPinHiddenTitle}
                         </p>
-                        <p className="mt-0.5 text-[11px] text-slate-600">
+                        <p className="mt-0.5 text-xs text-ink-muted">
                           {t.sellerPinHiddenDesc}
                         </p>
                       </div>
@@ -1058,69 +901,6 @@ export function EscrowDetailView({
           onAddMessage={onAddDisputeMessage}
           onTransition={executeTransition}
         />
-      )}
-
-      {/* Staged Milestones Schedule */}
-      {isMilestone && transaction.milestones && (
-        <div className="rounded-xl border border-border-hairline bg-surface p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-hairline pb-3">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">
-                {lang === 'fr'
-                  ? 'Échéancier des Jalons Protégés'
-                  : 'Staged Milestone Schedule'}
-              </h2>
-              <p className="mt-0.5 text-xs text-ink-muted">
-                {lang === 'fr'
-                  ? 'Libération partielle par code PIN dédié à chaque jalon.'
-                  : 'Partial vault release gated by a dedicated 6-digit PIN per milestone.'}
-              </p>
-            </div>
-            <span className="rounded-full border border-border-hairline bg-canvas px-2.5 py-0.5 text-xs font-semibold text-ink tabular-nums">
-              {milestoneProgress.completionPercentage}%{' '}
-              {lang === 'fr' ? 'libéré' : 'released'} ·{' '}
-              {milestoneProgress.releasedCount}/{milestoneProgress.totalCount}
-            </span>
-          </div>
-
-          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
-            {transaction.milestones.map((ms) => {
-              const badge = MILESTONE_STATUS_LABEL[ms.status];
-              const isCurrent = activeMilestone?.id === ms.id;
-              return (
-                <div
-                  key={ms.id}
-                  className={`rounded-lg border p-3.5 transition-colors duration-150 ${
-                    isCurrent
-                      ? 'border-trust/40 bg-trust-soft/40'
-                      : 'border-border-hairline bg-canvas'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-ink-muted tabular-nums">
-                      #{ms.index} · {ms.percentage}%
-                    </span>
-                    <span
-                      className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${badge.className}`}
-                    >
-                      {lang === 'fr' ? badge.fr : badge.en}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-xs font-semibold text-ink">
-                    {ms.title}
-                  </p>
-                  <p className="mt-1 text-sm font-bold text-ink tabular-nums">
-                    {formatMoney(ms.amount, transaction.currency)}
-                  </p>
-                  <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
-                    {lang === 'fr' ? 'Net :' : 'Net:'}{' '}
-                    {formatMoney(ms.netSellerAmount, transaction.currency)}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-        </div>
       )}
 
       {/* Immutable Audit Trail Table */}
