@@ -24,6 +24,12 @@ import { SellerTrustBadge } from '@/components/SellerTrustBadge';
 import { WalletLedgerView } from '@/components/WalletLedgerView';
 import { WebhookSimulatorPanel } from '@/components/WebhookSimulatorPanel';
 import {
+  DashboardHydrationSkeleton,
+  ToastProvider,
+  useToast,
+} from '@/components/ToastProvider';
+import { buildEscrowTransitionToastContent } from '@/lib/toast-queue';
+import {
   SAMPLE_TRANSACTIONS,
   addDisputeEvidence,
   addDisputeMessage,
@@ -122,6 +128,21 @@ function isCompletedStatus(status: EscrowStatus): boolean {
 
 export default function EscrowLinkApp() {
   const [lang, setLang] = useState<Lang>('fr');
+  return (
+    <ToastProvider lang={lang}>
+      <EscrowLinkWorkspace lang={lang} onLangChange={setLang} />
+    </ToastProvider>
+  );
+}
+
+function EscrowLinkWorkspace({
+  lang,
+  onLangChange,
+}: {
+  lang: Lang;
+  onLangChange: (nextLang: Lang) => void;
+}) {
+  const { pushToast } = useToast();
   const [actorView, setActorView] = useState<ActorView>('buyer');
   const [activeTab, setActiveTab] = useState<NavTab>('escrows');
   const [walletCurrency, setWalletCurrency] = useState<Currency>('XAF');
@@ -232,6 +253,15 @@ export default function EscrowLinkApp() {
     setWalletCurrency(newTx.currency);
     setActiveTab('escrows');
     setSelectedId(newTx.id);
+    pushToast({
+      variant: 'success',
+      title: isFr
+        ? `Escrow créé · ${newTx.reference}`
+        : `Escrow created · ${newTx.reference}`,
+      description: isFr
+        ? `${formatMoney(newTx.amount, newTx.currency)} · Prêt pour le dépôt sécurisé.`
+        : `${formatMoney(newTx.amount, newTx.currency)} · Ready for secure vault funding.`,
+    });
   }
 
   function handleTransition(
@@ -241,9 +271,11 @@ export default function EscrowLinkApp() {
   ): { ok: boolean; error?: string } {
     const target = transactions.find((tx) => tx.id === txId);
     if (!target) {
+      const msg = isFr ? 'Transaction introuvable.' : 'Transaction not found.';
+      pushToast({ variant: 'error', title: msg });
       return {
         ok: false,
-        error: isFr ? 'Transaction introuvable.' : 'Transaction not found.',
+        error: msg,
       };
     }
 
@@ -253,6 +285,16 @@ export default function EscrowLinkApp() {
         prev.map((tx) => (tx.id === txId ? result.transaction : tx))
       );
     }
+    pushToast(
+      buildEscrowTransitionToastContent({
+        action,
+        reference: target.reference,
+        ok: result.ok,
+        resultingStatus: result.transaction.status,
+        error: result.error,
+        lang,
+      })
+    );
     if (!result.ok) {
       return { ok: false, error: result.error };
     }
@@ -273,11 +315,23 @@ export default function EscrowLinkApp() {
     }
     const result = addDisputeEvidence(target, input);
     if (!result.ok) {
+      pushToast({
+        variant: 'error',
+        title: isFr ? 'Preuve refusée' : 'Evidence rejected',
+        description: result.error,
+      });
       return { ok: false, error: result.error };
     }
     setTransactions((prev) =>
       prev.map((tx) => (tx.id === txId ? result.transaction : tx))
     );
+    pushToast({
+      variant: 'success',
+      title: isFr
+        ? `Pièce SHA-256 ajoutée · ${target.reference}`
+        : `SHA-256 evidence logged · ${target.reference}`,
+      description: input.fileName,
+    });
     return { ok: true };
   }
 
@@ -294,11 +348,22 @@ export default function EscrowLinkApp() {
     }
     const result = addDisputeMessage(target, input);
     if (!result.ok) {
+      pushToast({
+        variant: 'error',
+        title: isFr ? 'Message refusé' : 'Message rejected',
+        description: result.error,
+      });
       return { ok: false, error: result.error };
     }
     setTransactions((prev) =>
       prev.map((tx) => (tx.id === txId ? result.transaction : tx))
     );
+    pushToast({
+      variant: 'info',
+      title: isFr
+        ? `Message d’arbitrage enregistré · ${target.reference}`
+        : `Dispute message recorded · ${target.reference}`,
+    });
     return { ok: true };
   }
 
@@ -312,8 +377,23 @@ export default function EscrowLinkApp() {
     });
     if (simResult.expiredCount > 0) {
       setTransactions(simResult.transactions);
+      pushToast({
+        variant: 'warning',
+        title: isFr
+          ? `Expiration SLA +${hours}h · Auto-remboursement`
+          : `SLA +${hours}h expired · Auto-refunded`,
+        description: isFr
+          ? `${simResult.expiredCount} contrat(s) remboursé(s) atomiquement (Δ = 0).`
+          : `${simResult.expiredCount} contract(s) atomically refunded (Δ = 0).`,
+      });
       return { ok: true, expiredCount: simResult.expiredCount };
     }
+    pushToast({
+      variant: 'info',
+      title: isFr
+        ? 'Aucun contrat éligible à l’expiration SLA'
+        : 'No contracts eligible for SLA expiry',
+    });
     return { ok: false, expiredCount: 0 };
   }
 
@@ -330,6 +410,15 @@ export default function EscrowLinkApp() {
     } catch {
       // Ignore storage errors
     }
+    pushToast({
+      variant: 'info',
+      title: isFr
+        ? 'Données de démonstration réinitialisées'
+        : 'Demo ledger reset',
+      description: isFr
+        ? 'Les 4 contrats Escrow initiaux ont été restaurés.'
+        : 'The 4 baseline escrow contracts have been restored.',
+    });
   }
 
   const filterTabs: { id: FilterTab; label: string; count: number }[] = [
@@ -351,7 +440,7 @@ export default function EscrowLinkApp() {
     <div className="min-h-screen bg-[#F8FAFC] text-[#0B1220]">
       <Navbar
         lang={lang}
-        onLangChange={setLang}
+        onLangChange={onLangChange}
         actorView={actorView}
         onActorViewChange={setActorView}
         activeTab={activeTab}
@@ -468,6 +557,10 @@ export default function EscrowLinkApp() {
               </div>
             </section>
 
+            {!hydrated ? (
+              <DashboardHydrationSkeleton lang={lang} />
+            ) : (
+              <>
             {/* KPI Summary Row */}
             <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               {/* Consolidated Multi-Currency Vault TVL */}
@@ -772,6 +865,8 @@ export default function EscrowLinkApp() {
                 </div>
               )}
             </section>
+              </>
+            )}
           </div>
         )}
       </main>
