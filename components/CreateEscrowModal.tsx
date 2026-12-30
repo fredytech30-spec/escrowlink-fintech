@@ -14,12 +14,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { FxPreviewCard } from '@/components/FxPreviewCard';
 import {
   MAX_MILESTONES,
   MIN_MILESTONES,
   createEscrowTransaction,
   formatMoney,
 } from '@/lib/escrow-engine';
+import { defaultTargetCurrencyForSource } from '@/lib/fx-preview';
 import {
   MILESTONE_PRESETS,
   computeEscrowPreviewBreakdown,
@@ -196,6 +198,9 @@ export function CreateEscrowModal({
   const [sellerName, setSellerName] = useState('');
   const [amountRaw, setAmountRaw] = useState('250000');
   const [currency, setCurrency] = useState<Currency>('XAF');
+  const [fxTargetCurrency, setFxTargetCurrency] = useState<Currency>(() =>
+    defaultTargetCurrencyForSource('XAF')
+  );
   const [paymentRail, setPaymentRail] = useState<PaymentRail>('mtn_momo');
   const [escrowMode, setEscrowMode] = useState<EscrowMode>('SINGLE');
   const [activePreset, setActivePreset] =
@@ -271,6 +276,9 @@ export function CreateEscrowModal({
 
   const handleCurrencyChange = (nextCurrency: Currency) => {
     setCurrency(nextCurrency);
+    if (fxTargetCurrency === nextCurrency) {
+      setFxTargetCurrency(defaultTargetCurrencyForSource(nextCurrency));
+    }
     if (nextCurrency === 'XAF' && numericAmount < 5000) {
       setAmountRaw('250000');
     } else if (nextCurrency !== 'XAF' && numericAmount > 50000) {
@@ -972,6 +980,15 @@ export function CreateEscrowModal({
                 )}
               </div>
             </div>
+
+            {/* Wise-style Live FX Conversion Preview */}
+            <FxPreviewCard
+              lang={lang}
+              amount={numericAmount}
+              sourceCurrency={currency}
+              targetCurrency={fxTargetCurrency}
+              onTargetCurrencyChange={setFxTargetCurrency}
+            />
 
             {error && (
               <div

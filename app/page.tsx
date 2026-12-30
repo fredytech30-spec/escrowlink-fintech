@@ -37,7 +37,10 @@ import {
   type TransitionPayload,
 } from '@/lib/escrow-engine';
 import { simulateSlaTimeAdvance } from '@/lib/expiry-engine';
-import { fromMinorUnits } from '@/lib/ledger';
+import {
+  SUPPORTED_FX_CURRENCIES,
+  buildConsolidatedVaultSummary,
+} from '@/lib/fx-preview';
 import {
   computeAllSellerTrustScores,
   computeSellerTrustScore,
@@ -121,6 +124,7 @@ export default function EscrowLinkApp() {
   const [actorView, setActorView] = useState<ActorView>('buyer');
   const [activeTab, setActiveTab] = useState<'escrows' | 'wallet'>('escrows');
   const [walletCurrency, setWalletCurrency] = useState<Currency>('XAF');
+  const [tvlCurrency, setTvlCurrency] = useState<Currency>('XAF');
   const [transactions, setTransactions] =
     useState<EscrowTransaction[]>(SAMPLE_TRANSACTIONS);
   const [hydrated, setHydrated] = useState(false);
@@ -168,6 +172,11 @@ export default function EscrowLinkApp() {
     [transactions]
   );
 
+  const consolidatedVault = useMemo(
+    () => buildConsolidatedVaultSummary(transactions, tvlCurrency),
+    [transactions, tvlCurrency]
+  );
+
   // KPI computations
   const kpis = useMemo(() => {
     const activeCount = transactions.filter((tx) =>
@@ -183,31 +192,12 @@ export default function EscrowLinkApp() {
       isCompletedStatus(tx.status)
     ).length;
 
-    const sumLockedMinor = (curr: Currency) =>
-      transactions
-        .filter(
-          (tx) =>
-            tx.currency === curr &&
-            (tx.status === 'FUNDED' ||
-              tx.status === 'SHIPPED' ||
-              tx.status === 'PARTIALLY_RELEASED' ||
-              tx.status === 'DISPUTED')
-        )
-        .reduce((acc, tx) => acc + getRemainingVaultMinor(tx), 0);
-
-    const lockedXaf = fromMinorUnits(sumLockedMinor('XAF'), 'XAF');
-    const lockedEur = fromMinorUnits(sumLockedMinor('EUR'), 'EUR');
-    const lockedUsd = fromMinorUnits(sumLockedMinor('USD'), 'USD');
-
     return {
       totalCount: transactions.length,
       activeCount,
       disputedCount,
       releasedCount,
       completedCount,
-      lockedXaf,
-      lockedEur,
-      lockedUsd,
     };
   }, [transactions]);
 
@@ -477,35 +467,81 @@ export default function EscrowLinkApp() {
 
             {/* KPI Summary Row */}
             <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {/* Segregated Vault */}
-              <div className="rounded-xl border border-[#E2E8F0] bg-white p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold tracking-wide text-[#64748B] uppercase">
-                    {isFr ? 'Coffre Séquestre (XAF)' : 'Vault Locked (XAF)'}
+              {/* Consolidated Multi-Currency Vault TVL */}
+              <div className="rounded-xl border border-border-hairline bg-surface p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
+                    {isFr ? 'TVL Coffre Consolidée' : 'Consolidated Vault TVL'}
                   </span>
-                  <Lock className="h-4 w-4 text-[#D97706]" />
+                  <div
+                    role="group"
+                    aria-label={
+                      isFr
+                        ? 'Devise de consolidation TVL'
+                        : 'TVL consolidation currency'
+                    }
+                    className="inline-flex items-center rounded-md border border-border-hairline bg-canvas p-0.5"
+                  >
+                    {SUPPORTED_FX_CURRENCIES.map((curr) => {
+                      const active = tvlCurrency === curr;
+                      return (
+                        <button
+                          key={curr}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setTvlCurrency(curr)}
+                          className={`rounded px-1.5 py-0.5 text-xs font-semibold transition-colors duration-150 motion-reduce:transition-none ${
+                            active
+                              ? 'bg-ink text-surface'
+                              : 'text-ink-muted hover:text-ink'
+                          }`}
+                        >
+                          {curr}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <p className="mt-2 text-xl font-semibold tracking-tight text-[#0B1220] tabular-nums">
-                  {formatMoney(kpis.lockedXaf, 'XAF')}
-                </p>
-                <p className="mt-1 text-[11px] text-[#64748B] tabular-nums">
-                  +{formatMoney(kpis.lockedEur, 'EUR')} ·{' '}
-                  {formatMoney(kpis.lockedUsd, 'USD')}
+
+                <div className="mt-2 flex items-baseline justify-between gap-2">
+                  <p className="text-xl font-semibold tracking-tight text-ink tabular-nums">
+                    {consolidatedVault.totalFormatted}
+                  </p>
+                  <Lock className="h-4 w-4 shrink-0 text-held-ink" aria-hidden="true" />
+                </div>
+
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-muted tabular-nums">
+                  {consolidatedVault.breakdown
+                    .filter((row) => row.originalMinor > 0)
+                    .map((row) => (
+                      <span key={row.currency}>
+                        {row.originalFormatted}
+                      </span>
+                    ))}
+                  {consolidatedVault.activeVaultCount === 0 && (
+                    <span>
+                      {isFr ? 'Aucun fonds bloqué' : 'No locked funds'}
+                    </span>
+                  )}
+                </div>
+
+                <p className="mt-1 font-mono text-xs text-ink-subtle tabular-nums">
+                  {consolidatedVault.beacParityLabel}
                 </p>
               </div>
 
               {/* Active Escrows */}
-              <div className="rounded-xl border border-[#E2E8F0] bg-white p-4">
+              <div className="rounded-xl border border-border-hairline bg-surface p-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold tracking-wide text-[#64748B] uppercase">
+                  <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
                     {isFr ? 'Contrats Actifs' : 'Active Contracts'}
                   </span>
-                  <ShieldCheck className="h-4 w-4 text-[#0F766E]" />
+                  <ShieldCheck className="h-4 w-4 text-trust" aria-hidden="true" />
                 </div>
-                <p className="mt-2 text-xl font-semibold tracking-tight text-[#0B1220] tabular-nums">
+                <p className="mt-2 text-xl font-semibold tracking-tight text-ink tabular-nums">
                   {kpis.activeCount}
                 </p>
-                <p className="mt-1 text-[11px] text-[#64748B]">
+                <p className="mt-1 text-xs text-ink-muted">
                   {isFr
                     ? 'En dépôt, expédition ou attente PIN'
                     : 'Funding, in-transit, or awaiting PIN'}
@@ -513,29 +549,30 @@ export default function EscrowLinkApp() {
               </div>
 
               {/* Disputes */}
-              <div className="rounded-xl border border-[#E2E8F0] bg-white p-4">
+              <div className="rounded-xl border border-border-hairline bg-surface p-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold tracking-wide text-[#64748B] uppercase">
+                  <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
                     {isFr ? 'Litiges Ouverts' : 'Open Disputes'}
                   </span>
                   <AlertTriangle
+                    aria-hidden="true"
                     className={`h-4 w-4 ${
                       kpis.disputedCount > 0
-                        ? 'text-[#DC2626]'
-                        : 'text-[#94A3B8]'
+                        ? 'text-dispute'
+                        : 'text-ink-subtle'
                     }`}
                   />
                 </div>
                 <p
                   className={`mt-2 text-xl font-semibold tracking-tight tabular-nums ${
                     kpis.disputedCount > 0
-                      ? 'text-[#DC2626]'
-                      : 'text-[#0B1220]'
+                      ? 'text-dispute'
+                      : 'text-ink'
                   }`}
                 >
                   {kpis.disputedCount}
                 </p>
-                <p className="mt-1 text-[11px] text-[#64748B]">
+                <p className="mt-1 text-xs text-ink-muted">
                   {isFr
                     ? 'Fonds gelés en attente d’arbitrage'
                     : 'Settlement frozen pending arbiter ruling'}
@@ -543,17 +580,17 @@ export default function EscrowLinkApp() {
               </div>
 
               {/* Released */}
-              <div className="rounded-xl border border-[#E2E8F0] bg-white p-4">
+              <div className="rounded-xl border border-border-hairline bg-surface p-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold tracking-wide text-[#64748B] uppercase">
+                  <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
                     {isFr ? 'Contrats Libérés' : 'Released Contracts'}
                   </span>
-                  <CheckCircle2 className="h-4 w-4 text-[#15803D]" />
+                  <CheckCircle2 className="h-4 w-4 text-released" aria-hidden="true" />
                 </div>
-                <p className="mt-2 text-xl font-semibold tracking-tight text-[#15803D] tabular-nums">
+                <p className="mt-2 text-xl font-semibold tracking-tight text-released tabular-nums">
                   {kpis.releasedCount}
                 </p>
-                <p className="mt-1 text-[11px] text-[#64748B]">
+                <p className="mt-1 text-xs text-ink-muted tabular-nums">
                   {isFr
                     ? `Sur ${kpis.totalCount} contrats au registre`
                     : `Out of ${kpis.totalCount} total ledger contracts`}
