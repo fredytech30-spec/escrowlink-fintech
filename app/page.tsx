@@ -73,37 +73,37 @@ const STATUS_BADGE: Record<
   CREATED: {
     fr: 'Créé',
     en: 'Created',
-    className: 'border-slate-300 bg-slate-100 text-slate-700',
+    className: 'border-border-strong bg-canvas text-ink-muted',
   },
   FUNDED: {
     fr: 'Fonds bloqués',
     en: 'Funds Locked',
-    className: 'border-[#D97706]/30 bg-[#FFFBEB] text-[#D97706]',
+    className: 'border-held/40 bg-held-soft text-held-ink',
   },
   SHIPPED: {
     fr: 'Livré · PIN requis',
     en: 'Delivered · PIN Required',
-    className: 'border-[#0F766E]/30 bg-[#F0FDFA] text-[#0F766E]',
+    className: 'border-trust/35 bg-trust-soft text-trust',
   },
   PARTIALLY_RELEASED: {
     fr: 'Libéré partiel · Jalons',
     en: 'Partial Release · Staged',
-    className: 'border-trust/30 bg-trust-soft text-trust',
+    className: 'border-trust/35 bg-trust-soft text-trust',
   },
   RELEASED: {
     fr: 'Libéré',
     en: 'Released',
-    className: 'border-[#15803D]/30 bg-[#F0FDF4] text-[#15803D]',
+    className: 'border-released/35 bg-released-soft text-released',
   },
   DISPUTED: {
     fr: 'Litige · Gelé',
     en: 'Disputed · Frozen',
-    className: 'border-[#DC2626]/30 bg-[#FEF2F2] text-[#DC2626]',
+    className: 'border-dispute/35 bg-dispute-soft text-dispute-ink',
   },
   REFUNDED: {
     fr: 'Remboursé',
     en: 'Refunded',
-    className: 'border-slate-300 bg-slate-100 text-slate-700',
+    className: 'border-border-strong bg-canvas text-ink-muted',
   },
 };
 
@@ -112,6 +112,16 @@ const RAIL_LABELS: Record<PaymentRail, string> = {
   orange_money: 'Orange Money',
   card_stripe: 'Card / Stripe',
 };
+
+function formatShortDate(iso: string, lang: Lang): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat(lang === 'fr' ? 'fr-FR' : 'en-US', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(date);
+}
 
 function isActiveStatus(status: EscrowStatus): boolean {
   return (
@@ -156,6 +166,10 @@ function EscrowLinkWorkspace({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
 
   const isFr = lang === 'fr';
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   // Hydrate from localStorage and resolve ?escrow=<id|reference> deep-links
   useEffect(() => {
@@ -456,7 +470,7 @@ function EscrowLinkWorkspace({
   ];
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0B1220]">
+    <div className="min-h-screen bg-canvas text-ink">
       <Navbar
         lang={lang}
         onLangChange={onLangChange}
@@ -467,7 +481,7 @@ function EscrowLinkWorkspace({
         onOpenCreate={() => setIsCreateOpen(true)}
       />
 
-      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8 print:max-w-none print:p-0">
         {activeTab === 'wallet' ? (
           <WalletLedgerView
             lang={lang}
@@ -504,23 +518,23 @@ function EscrowLinkWorkspace({
         ) : (
           <div className="space-y-6">
             {/* Hero Trust Strip */}
-            <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+            <section className="rounded-xl border border-border-hairline bg-surface p-6">
               <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
                 <div className="max-w-2xl space-y-2.5">
-                  <div className="inline-flex items-center gap-1.5 rounded-full border border-[#0F766E]/20 bg-[#F0FDFA] px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-[#0F766E] uppercase">
-                    <ShieldCheck className="h-3.5 w-3.5" />
+                  <div className="inline-flex items-center gap-1.5 rounded-full border border-trust/25 bg-trust-soft px-2.5 py-0.5 text-xs font-semibold tracking-wide text-trust uppercase">
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>
                       {isFr
                         ? 'Séquestre Atomique · Mobile Money & Cartes'
                         : 'Atomic Escrow · Mobile Money & Cards'}
                     </span>
                   </div>
-                  <h1 className="text-2xl font-semibold tracking-tight text-[#0B1220] sm:text-[26px]">
+                  <h1 className="text-2xl font-semibold tracking-tight text-ink sm:text-[26px]">
                     {isFr
                       ? 'Paiements séquestres protégés par code PIN de livraison.'
                       : 'Escrow payments protected by 6-digit Delivery PIN.'}
                   </h1>
-                  <p className="text-sm leading-relaxed text-[#475569]">
+                  <p className="text-sm leading-relaxed text-ink-muted">
                     {isFr
                       ? 'Cantonnez les fonds en toute neutralité, vérifiez la réception via code PIN privé et déclenchez un règlement atomique. Basculez entre Acheteur, Vendeur et Arbitre en 1 clic dans la barre supérieure.'
                       : 'Hold funds in segregated custody, verify delivery with a private 6-digit PIN, and trigger atomic settlement. Switch between Buyer, Seller, and Arbiter views in 1 click from the top bar.'}
@@ -531,26 +545,26 @@ function EscrowLinkWorkspace({
                   <button
                     type="button"
                     onClick={() => setIsCreateOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#115E59]"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-trust px-4 py-2.5 text-xs font-semibold text-surface shadow-xs transition-colors duration-150 hover:bg-trust-hover motion-reduce:transition-none"
                   >
-                    <Plus className="h-4 w-4" strokeWidth={2.4} />
+                    <Plus className="h-4 w-4" strokeWidth={2.4} aria-hidden="true" />
                     <span>{isFr ? 'Créer un Escrow' : 'Create Escrow'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleTabChange('wallet')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-4 py-2.5 text-xs font-semibold text-[#0B1220] transition-colors hover:bg-[#F8FAFC]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-hairline bg-surface px-4 py-2.5 text-xs font-semibold text-ink transition-colors duration-150 hover:bg-canvas motion-reduce:transition-none"
                   >
-                    <Wallet className="h-4 w-4 text-[#0F766E]" />
+                    <Wallet className="h-4 w-4 text-trust" aria-hidden="true" />
                     <span>{isFr ? 'Portefeuille' : 'Wallet Ledger'}</span>
                   </button>
                 </div>
               </div>
 
               {/* Trust Invariants Bar */}
-              <div className="mt-5 grid grid-cols-1 gap-3 border-t border-[#E2E8F0] pt-4 text-xs text-[#475569] sm:grid-cols-3">
+              <div className="mt-5 grid grid-cols-1 gap-3 border-t border-border-hairline pt-4 text-xs text-ink-muted sm:grid-cols-3">
                 <div className="flex items-center gap-2">
-                  <Lock className="h-4 w-4 shrink-0 text-[#0F766E]" />
+                  <Lock className="h-4 w-4 shrink-0 text-trust" aria-hidden="true" />
                   <span>
                     {isFr
                       ? 'Fonds cantonnés · Conservation vérifiée'
@@ -558,7 +572,7 @@ function EscrowLinkWorkspace({
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <KeyRound className="h-4 w-4 shrink-0 text-[#0F766E]" />
+                  <KeyRound className="h-4 w-4 shrink-0 text-trust" aria-hidden="true" />
                   <span>
                     {isFr
                       ? 'PIN 6 chiffres invisible côté vendeur'
@@ -566,7 +580,7 @@ function EscrowLinkWorkspace({
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Scale className="h-4 w-4 shrink-0 text-[#0F766E]" />
+                  <Scale className="h-4 w-4 shrink-0 text-trust" aria-hidden="true" />
                   <span>
                     {isFr
                       ? 'Arbitrage impartial & journal horodaté'
@@ -673,7 +687,7 @@ function EscrowLinkWorkspace({
                     aria-hidden="true"
                     className={`h-4 w-4 ${
                       kpis.disputedCount > 0
-                        ? 'text-dispute'
+                        ? 'text-dispute-ink'
                         : 'text-ink-subtle'
                     }`}
                   />
@@ -681,7 +695,7 @@ function EscrowLinkWorkspace({
                 <p
                   className={`mt-2 text-xl font-semibold tracking-tight tabular-nums ${
                     kpis.disputedCount > 0
-                      ? 'text-dispute'
+                      ? 'text-dispute-ink'
                       : 'text-ink'
                   }`}
                 >
@@ -713,10 +727,10 @@ function EscrowLinkWorkspace({
               </div>
             </section>
 
-            {/* Filterable Escrow Transactions List */}
-            <section className="overflow-hidden rounded-xl border border-[#E2E8F0] bg-white">
+            {/* Mercury-Style Responsive Escrow Ledger Table */}
+            <section className="overflow-hidden rounded-xl border border-border-hairline bg-surface">
               {/* Filter Bar */}
-              <div className="flex flex-col justify-between gap-3 border-b border-[#E2E8F0] px-5 py-4 md:flex-row md:items-center">
+              <div className="flex flex-col justify-between gap-3 border-b border-border-hairline px-5 py-4 md:flex-row md:items-center">
                 <div
                   role="tablist"
                   aria-label={isFr ? 'Filtrer les escrows' : 'Filter escrows'}
@@ -731,18 +745,18 @@ function EscrowLinkWorkspace({
                         role="tab"
                         aria-selected={active}
                         onClick={() => setFilter(tab.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors duration-150 motion-reduce:transition-none ${
                           active
-                            ? 'bg-[#0B1220] text-white'
-                            : 'border border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0B1220]'
+                            ? 'bg-ink text-surface'
+                            : 'border border-border-hairline bg-surface text-ink-muted hover:bg-canvas hover:text-ink'
                         }`}
                       >
                         <span>{tab.label}</span>
                         <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] tabular-nums ${
+                          className={`rounded px-1.5 py-0.5 text-xs tabular-nums ${
                             active
-                              ? 'bg-white/20 text-white'
-                              : 'bg-[#F1F5F9] text-[#64748B]'
+                              ? 'bg-surface/20 text-surface'
+                              : 'bg-canvas text-ink-muted'
                           }`}
                         >
                           {tab.count}
@@ -754,17 +768,25 @@ function EscrowLinkWorkspace({
 
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1 md:w-64">
-                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3B8]" />
+                    <Search
+                      className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-subtle"
+                      aria-hidden="true"
+                    />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
+                      aria-label={
+                        isFr
+                          ? 'Rechercher une transaction escrow'
+                          : 'Search escrow transactions'
+                      }
                       placeholder={
                         isFr
                           ? 'Référence, titre, acheteur...'
                           : 'Reference, title, party...'
                       }
-                      className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] py-1.5 pr-3 pl-8 text-xs text-[#0B1220] placeholder:text-[#94A3B8] focus:border-[#0F766E] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F766E]/15"
+                      className="w-full rounded-lg border border-border-hairline bg-canvas py-1.5 pr-3 pl-8 text-xs text-ink placeholder:text-ink-subtle focus:border-trust focus:bg-surface focus:ring-2 focus:ring-trust/15 focus:outline-none"
                     />
                   </div>
                   <button
@@ -775,9 +797,9 @@ function EscrowLinkWorkspace({
                         ? 'Réinitialiser les données de démonstration'
                         : 'Reset demo transactions'
                     }
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#64748B] transition-colors hover:bg-[#F8FAFC] hover:text-[#0B1220]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:bg-canvas hover:text-ink motion-reduce:transition-none"
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span className="hidden sm:inline">
                       {isFr ? 'Démo' : 'Reset'}
                     </span>
@@ -788,100 +810,274 @@ function EscrowLinkWorkspace({
               {/* Transaction Rows */}
               {filteredTransactions.length === 0 ? (
                 <div className="px-6 py-12 text-center">
-                  <p className="text-sm font-medium text-[#0B1220]">
+                  <p className="text-sm font-medium text-ink">
                     {isFr
                       ? 'Aucune transaction ne correspond à ce filtre.'
                       : 'No escrow contracts match this filter.'}
                   </p>
-                  <p className="mt-1 text-xs text-[#64748B]">
+                  <p className="mt-1 text-xs text-ink-subtle">
                     {isFr
                       ? 'Essayez un autre onglet ou créez un nouvel escrow sécurisé.'
                       : 'Try another filter tab or create a new protected escrow.'}
                   </p>
                 </div>
               ) : (
-                <div className="divide-y divide-[#E2E8F0]">
-                  {filteredTransactions.map((tx) => {
-                    const badge = STATUS_BADGE[tx.status];
-                    const RailIcon =
-                      tx.paymentRail === 'card_stripe'
-                        ? CreditCard
-                        : Smartphone;
-                    const sellerReport =
-                      sellerTrustScores.get(normalizeSellerName(tx.sellerName)) ??
-                      computeSellerTrustScore(tx.sellerName, transactions);
-                    return (
-                      <button
-                        key={tx.id}
-                        type="button"
-                        onClick={() => setSelectedId(tx.id)}
-                        className="group flex w-full flex-col justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-[#F8FAFC] sm:flex-row sm:items-center"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="rounded border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0B1220]">
-                              {tx.reference}
-                            </span>
-                            <span
-                              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${badge.className}`}
+                <>
+                  {/* Desktop Mercury Table */}
+                  <div className="hidden overflow-x-auto md:block">
+                    <table
+                      aria-label={
+                        isFr
+                          ? 'Registre des contrats séquestres'
+                          : 'Escrow contracts ledger'
+                      }
+                      className="w-full border-collapse text-left text-xs"
+                    >
+                      <thead>
+                        <tr className="border-b border-border-hairline bg-canvas text-xs font-semibold tracking-wide text-ink-muted uppercase">
+                          <th scope="col" className="px-5 py-3">
+                            {isFr ? 'Contrat' : 'Contract'}
+                          </th>
+                          <th scope="col" className="px-4 py-3">
+                            {isFr ? 'Parties & Trust' : 'Counterparties'}
+                          </th>
+                          <th scope="col" className="px-4 py-3">
+                            {isFr ? 'Statut' : 'Status'}
+                          </th>
+                          <th scope="col" className="px-4 py-3">
+                            {isFr ? 'Rail' : 'Rail'}
+                          </th>
+                          <th scope="col" className="px-4 py-3">
+                            {isFr ? 'Création' : 'Created'}
+                          </th>
+                          <th scope="col" className="px-5 py-3 text-right">
+                            {isFr ? 'Montant & Net' : 'Gross / Net'}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border-hairline">
+                        {filteredTransactions.map((tx) => {
+                          const badge = STATUS_BADGE[tx.status];
+                          const RailIcon =
+                            tx.paymentRail === 'card_stripe'
+                              ? CreditCard
+                              : Smartphone;
+                          const sellerReport =
+                            sellerTrustScores.get(
+                              normalizeSellerName(tx.sellerName)
+                            ) ?? computeSellerTrustScore(tx.sellerName, transactions);
+                          const milestoneCount = isMilestoneEscrow(tx)
+                            ? getMilestoneProgress(tx)
+                            : null;
+
+                          return (
+                            <tr
+                              key={tx.id}
+                              onClick={() => setSelectedId(tx.id)}
+                              className="group cursor-pointer transition-colors duration-150 hover:bg-canvas/85 motion-reduce:transition-none"
                             >
-                              {isFr ? badge.fr : badge.en}
-                            </span>
-                            <span className="inline-flex items-center gap-1 rounded border border-[#E2E8F0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#475569]">
-                              <RailIcon className="h-3 w-3 text-[#0F766E]" />
-                              {RAIL_LABELS[tx.paymentRail]}
-                            </span>
-                            {isMilestoneEscrow(tx) && (() => {
-                              const msProgress = getMilestoneProgress(tx);
-                              return (
-                                <span className="inline-flex items-center rounded-full border border-border-hairline bg-canvas px-2 py-0.5 text-xs font-semibold text-ink tabular-nums">
-                                  {msProgress.releasedCount}/{msProgress.totalCount}{' '}
-                                  {isFr ? 'jalons' : 'milestones'}
+                              <td className="px-5 py-3.5 align-top">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="rounded border border-border-hairline bg-canvas px-2 py-0.5 font-mono text-xs font-semibold text-ink tabular-nums">
+                                      {tx.reference}
+                                    </span>
+                                    {milestoneCount && (
+                                      <span className="inline-flex items-center rounded-full border border-border-hairline bg-surface px-2 py-0.5 text-xs font-semibold text-ink tabular-nums">
+                                        {milestoneCount.releasedCount}/
+                                        {milestoneCount.totalCount}{' '}
+                                        {isFr ? 'jalons' : 'milestones'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedId(tx.id);
+                                    }}
+                                    aria-label={
+                                      isFr
+                                        ? `Ouvrir le contrat ${tx.reference} : ${tx.title}`
+                                        : `Open contract ${tx.reference}: ${tx.title}`
+                                    }
+                                    className="block max-w-xs truncate text-left text-sm font-semibold text-ink transition-colors duration-150 group-hover:text-trust motion-reduce:transition-none"
+                                  >
+                                    {tx.title}
+                                  </button>
+                                  <p className="text-xs text-ink-subtle">
+                                    {tx.category}
+                                  </p>
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3.5 align-middle">
+                                <div className="space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                    <span className="font-medium text-ink">
+                                      {tx.buyerName}
+                                    </span>
+                                    <ArrowRight
+                                      className="h-3 w-3 text-ink-subtle"
+                                      aria-hidden="true"
+                                    />
+                                    <span className="font-medium text-ink">
+                                      {tx.sellerName}
+                                    </span>
+                                  </div>
+                                  <SellerTrustBadge
+                                    lang={lang}
+                                    report={sellerReport}
+                                    variant="compact"
+                                  />
+                                </div>
+                              </td>
+
+                              <td className="whitespace-nowrap px-4 py-3.5 align-middle">
+                                <span
+                                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badge.className}`}
+                                >
+                                  {isFr ? badge.fr : badge.en}
                                 </span>
-                              );
-                            })()}
-                          </div>
+                              </td>
 
-                          <p className="truncate text-sm font-semibold text-[#0B1220] group-hover:text-[#0F766E]">
-                            {tx.title}
-                          </p>
+                              <td className="whitespace-nowrap px-4 py-3.5 align-middle">
+                                <span className="inline-flex items-center gap-1.5 rounded border border-border-hairline bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+                                  <RailIcon
+                                    className="h-3.5 w-3.5 text-trust"
+                                    aria-hidden="true"
+                                  />
+                                  {RAIL_LABELS[tx.paymentRail]}
+                                </span>
+                              </td>
 
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#64748B]">
-                            <span className="font-medium text-[#334155]">
-                              {tx.buyerName}
-                            </span>
-                            <ArrowRight className="h-3 w-3 text-[#94A3B8]" />
-                            <span className="font-medium text-[#334155]">
-                              {tx.sellerName}
-                            </span>
-                            <SellerTrustBadge
-                              lang={lang}
-                              report={sellerReport}
-                              variant="compact"
-                            />
-                            <span className="text-[#CBD5E1]">·</span>
-                            <span>{tx.category}</span>
-                          </div>
-                        </div>
+                              <td className="whitespace-nowrap px-4 py-3.5 align-middle text-xs text-ink-muted tabular-nums">
+                                {formatShortDate(tx.createdAt, lang)}
+                              </td>
 
-                        <div className="flex shrink-0 items-center justify-between gap-4 sm:justify-end">
-                          <div className="text-left sm:text-right">
-                            <p className="text-base font-semibold tracking-tight text-[#0B1220] tabular-nums">
-                              {formatMoney(tx.amount, tx.currency)}
-                            </p>
-                            <p className="text-[11px] text-[#64748B] tabular-nums">
-                              {isFr ? 'Net vendeur :' : 'Seller net:'}{' '}
-                              <span className="font-medium text-[#15803D]">
-                                {formatMoney(tx.netSellerAmount, tx.currency)}
+                              <td className="whitespace-nowrap px-5 py-3.5 text-right align-middle">
+                                <div className="inline-flex items-center gap-3">
+                                  <div>
+                                    <p className="text-sm font-semibold tracking-tight text-ink tabular-nums">
+                                      {formatMoney(tx.amount, tx.currency)}
+                                    </p>
+                                    <p className="text-xs text-ink-muted tabular-nums">
+                                      {isFr ? 'Net :' : 'Net:'}{' '}
+                                      <span className="font-semibold text-released">
+                                        {formatMoney(
+                                          tx.netSellerAmount,
+                                          tx.currency
+                                        )}
+                                      </span>
+                                    </p>
+                                  </div>
+                                  <ChevronRight
+                                    className="h-4 w-4 text-ink-subtle transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-trust motion-reduce:transition-none motion-reduce:group-hover:translate-x-0"
+                                    aria-hidden="true"
+                                  />
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Mobile Mercury Cards */}
+                  <div className="divide-y divide-border-hairline md:hidden">
+                    {filteredTransactions.map((tx) => {
+                      const badge = STATUS_BADGE[tx.status];
+                      const RailIcon =
+                        tx.paymentRail === 'card_stripe'
+                          ? CreditCard
+                          : Smartphone;
+                      const sellerReport =
+                        sellerTrustScores.get(
+                          normalizeSellerName(tx.sellerName)
+                        ) ?? computeSellerTrustScore(tx.sellerName, transactions);
+                      return (
+                        <button
+                          key={tx.id}
+                          type="button"
+                          onClick={() => setSelectedId(tx.id)}
+                          className="group flex w-full flex-col justify-between gap-3 px-4 py-4 text-left transition-colors duration-150 hover:bg-canvas motion-reduce:transition-none"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded border border-border-hairline bg-canvas px-2 py-0.5 font-mono text-xs font-semibold text-ink tabular-nums">
+                                {tx.reference}
                               </span>
+                              <span
+                                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badge.className}`}
+                              >
+                                {isFr ? badge.fr : badge.en}
+                              </span>
+                              <span className="inline-flex items-center gap-1 rounded border border-border-hairline bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+                                <RailIcon
+                                  className="h-3 w-3 text-trust"
+                                  aria-hidden="true"
+                                />
+                                {RAIL_LABELS[tx.paymentRail]}
+                              </span>
+                              {isMilestoneEscrow(tx) && (() => {
+                                const msProgress = getMilestoneProgress(tx);
+                                return (
+                                  <span className="inline-flex items-center rounded-full border border-border-hairline bg-canvas px-2 py-0.5 text-xs font-semibold text-ink tabular-nums">
+                                    {msProgress.releasedCount}/{msProgress.totalCount}{' '}
+                                    {isFr ? 'jalons' : 'milestones'}
+                                  </span>
+                                );
+                              })()}
+                            </div>
+
+                            <p className="truncate text-sm font-semibold text-ink group-hover:text-trust">
+                              {tx.title}
                             </p>
+
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-muted">
+                              <span className="font-medium text-ink">
+                                {tx.buyerName}
+                              </span>
+                              <ArrowRight
+                                className="h-3 w-3 text-ink-subtle"
+                                aria-hidden="true"
+                              />
+                              <span className="font-medium text-ink">
+                                {tx.sellerName}
+                              </span>
+                              <SellerTrustBadge
+                                lang={lang}
+                                report={sellerReport}
+                                variant="compact"
+                              />
+                              <span className="text-border-strong">·</span>
+                              <span>{tx.category}</span>
+                            </div>
                           </div>
-                          <ChevronRight className="h-4 w-4 text-[#94A3B8] transition-transform group-hover:translate-x-0.5 group-hover:text-[#0F766E]" />
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+
+                          <div className="flex items-center justify-between gap-4 border-t border-border-hairline pt-2.5">
+                            <div>
+                              <p className="text-base font-semibold tracking-tight text-ink tabular-nums">
+                                {formatMoney(tx.amount, tx.currency)}
+                              </p>
+                              <p className="text-xs text-ink-muted tabular-nums">
+                                {isFr ? 'Net vendeur :' : 'Seller net:'}{' '}
+                                <span className="font-medium text-released">
+                                  {formatMoney(tx.netSellerAmount, tx.currency)}
+                                </span>
+                              </p>
+                            </div>
+                            <ChevronRight
+                              className="h-4 w-4 text-ink-subtle transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-trust motion-reduce:transition-none"
+                              aria-hidden="true"
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </section>
               </>
@@ -890,11 +1086,11 @@ function EscrowLinkWorkspace({
         )}
       </main>
 
-      <footer className="mt-12 border-t border-[#E2E8F0] bg-white">
-        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-2 px-4 py-5 text-xs text-[#64748B] sm:flex-row sm:px-6">
+      <footer className="print:hidden mt-12 border-t border-border-hairline bg-surface">
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-2 px-4 py-5 text-xs text-ink-muted sm:flex-row sm:px-6">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-[#0F766E]" />
-            <span className="font-medium text-[#0B1220]">EscrowLink</span>
+            <ShieldCheck className="h-4 w-4 text-trust" aria-hidden="true" />
+            <span className="font-medium text-ink">EscrowLink</span>
             <span>·</span>
             <span>
               {isFr
@@ -902,7 +1098,7 @@ function EscrowLinkWorkspace({
                 : 'Atomic escrow & Delivery PIN settlement engine'}
             </span>
           </div>
-          <span className="font-mono text-[11px] text-[#94A3B8]">
+          <span className="font-mono text-xs text-ink-subtle tabular-nums">
             XAF · EUR · USD · 2.5% Fee
           </span>
         </div>

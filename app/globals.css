@@ -14,6 +14,7 @@
   --color-trust-soft: #F0FDFA;
 
   --color-released: #15803D;
+  --color-released-hover: #166534;
   --color-released-soft: #F0FDF4;
 
   --color-held: #B45309;
@@ -21,6 +22,8 @@
   --color-held-soft: #FFFBEB;
 
   --color-dispute: #DC2626;
+  --color-dispute-ink: #B91C1C;
+  --color-dispute-hover: #B91C1C;
   --color-dispute-soft: #FEF2F2;
 
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -97,4 +100,52 @@
   background-color: var(--color-surface);
   border: 1px solid var(--color-border-hairline);
   border-radius: 0.75rem;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 14mm 16mm;
+}
+
+.print-avoid-break {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+@media print {
+  html,
+  body {
+    background-color: var(--color-surface) !important;
+    color: var(--color-ink) !important;
+    min-height: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .print-receipt-sheet {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background-color: var(--color-surface) !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
 }

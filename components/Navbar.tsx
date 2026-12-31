@@ -47,7 +47,7 @@ export function Navbar({
   const isFr = lang === 'fr';
 
   return (
-    <header className="sticky top-0 z-40 border-b border-border-hairline bg-surface/95 backdrop-blur-sm">
+    <header className="print:hidden sticky top-0 z-40 border-b border-border-hairline bg-surface/95 backdrop-blur-sm">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="flex min-h-16 flex-wrap items-center justify-between gap-3 py-2.5">
           {/* Brand + Primary Navigation */}

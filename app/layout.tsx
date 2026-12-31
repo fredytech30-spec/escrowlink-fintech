@@ -10,8 +10,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className="bg-[#F8FAFC] text-[#0B1220]">
-      <body className="min-h-screen bg-[#F8FAFC] text-[#0B1220] antialiased selection:bg-[#0F766E]/15 selection:text-[#0F766E]">
+    <html lang="fr" className="bg-canvas text-ink">
+      <body className="min-h-screen bg-canvas text-ink antialiased selection:bg-trust/15 selection:text-trust">
         {children}
       </body>
     </html>

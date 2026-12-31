@@ -448,7 +448,7 @@ export function CreateEscrowModal({
         {/* Header */}
         <div className="flex items-start justify-between border-b border-border-hairline bg-canvas px-6 py-4">
           <div>
-            <div className="mb-1 inline-flex items-center gap-1.5 rounded-full border border-trust/25 bg-trust-soft px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-trust uppercase">
+            <div className="mb-1 inline-flex items-center gap-1.5 rounded-full border border-trust/25 bg-trust-soft px-2.5 py-0.5 text-xs font-semibold tracking-wide text-trust uppercase">
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               {t.badge}
             </div>
@@ -932,7 +932,7 @@ export function CreateEscrowModal({
             {/* Live 2.5% Fee Breakdown (Minor-Unit Exact) */}
             <div className="rounded-lg border border-border-hairline bg-canvas p-4">
               <div className="mb-2.5 flex items-center justify-between">
-                <span className="text-[11px] font-semibold tracking-wide text-ink-muted uppercase">
+                <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
                   {t.breakdownTitle}
                 </span>
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-trust tabular-nums">
